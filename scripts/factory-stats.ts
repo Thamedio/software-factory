@@ -13,7 +13,10 @@ import { existsSync, readFileSync } from "node:fs";
 type Run = {
   t: string; repo: string; issue: number; phase: "check" | "build" | "accept"; mode?: string;
   status: string; seconds: number | null; turns: number | null; costUsd: number | null; model?: string;
+  claudeVersion?: string; maxTempC?: number;
 };
+// Zeile zum Ergebnis einer Aufgabe (phase "outcome"): PR gemergt oder ohne Merge geschlossen
+type Outcome = { t: string; repo: string; issue: number; phase: "outcome"; status: "merged" | "closed"; changeRequests: number; reworks: number; seconds: number | null };
 
 const file = process.env.FACTORY_METRICS ?? "/var/lib/software-factory/metrics.jsonl";
 const arg = (name: string) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
@@ -22,12 +25,21 @@ const repoFilter = arg("--repo");
 const since = arg("--seit"), until = arg("--bis");
 
 if (!existsSync(file)) { console.log(`Noch keine Daten (${file} fehlt).`); process.exit(0); }
-let runs: Run[] = readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-if (days > 0) runs = runs.filter((r) => Date.now() - Date.parse(r.t) <= days * 86400000);
-if (repoFilter) runs = runs.filter((r) => r.repo.includes(repoFilter));
-if (since) runs = runs.filter((r) => r.t >= since);
-if (until) runs = runs.filter((r) => r.t < until);
-if (runs.length === 0) { console.log("Keine Läufe im gewählten Zeitraum."); process.exit(0); }
+let lines: (Run | Outcome)[] = readFileSync(file, "utf8").trim().split("\n").filter(Boolean)
+  .flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); // eine abgeschnittene Zeile darf die Auswertung nicht kippen
+if (days > 0) lines = lines.filter((r) => Date.now() - Date.parse(r.t) <= days * 86400000);
+if (repoFilter) lines = lines.filter((r) => r.repo.includes(repoFilter));
+if (since) lines = lines.filter((r) => r.t >= since);
+if (until) lines = lines.filter((r) => r.t < until);
+if (lines.length === 0) { console.log("Keine Läufe im gewählten Zeitraum."); process.exit(0); }
+// Ergebnis-Zeilen sind keine Läufe. Je Aufgabe zählt das letzte Ergebnis (ein geschlossener PR kann später doch gemergt werden).
+const outcomeByTask = new Map<string, Outcome>();
+for (const l of lines) if (l.phase === "outcome") outcomeByTask.set(`${l.repo}#${l.issue}`, l);
+const outcomes = [...outcomeByTask.values()];
+const allRuns = lines.filter((l): l is Run => l.phase !== "outcome");
+// Abgebrochene Läufe ohne eigenes Verschulden (Docker-/Server-Neustart, Sicherungsschalter) verfälschen die Quoten nicht
+const lostRuns = allRuns.filter((r) => r.status === "lost"), pausedRuns = allRuns.filter((r) => r.status === "paused");
+const runs = allRuns.filter((r) => r.status !== "lost" && r.status !== "paused");
 
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 const avg = (xs: number[]) => (xs.length ? sum(xs) / xs.length : 0);
@@ -58,7 +70,18 @@ const summary = {
   entwicklung: { laeufe: builds.length, schnittSek: avg(builds.map((r) => r.seconds ?? 0)), schnittSchritte: avg(builds.map((r) => r.turns ?? 0)), aenderungswuensche: builds.filter((r) => r.mode === "change-request").length, rueckgabenAusAbnahme: builds.filter((r) => r.mode === "rework").length },
   abnahme: { laeufe: accepts.length, bestanden: accepts.filter((r) => r.status === "review").length, zurueckgegeben: accepts.filter((r) => r.status === "working").length, nichtBestandenMensch: accepts.filter((r) => r.status === "unresolved").length, beimErstenMalBestanden: firstPass, mitAbnahme: firstAccept.length },
   fehlgeschlagen: runs.filter((r) => r.status === "failed").length,
-  kostenGegenwertUsd: sum(runs.map((r) => r.costUsd ?? 0)),
+  verloren: lostRuns.length,
+  pausiert: pausedRuns.length,
+  ergebnis: {
+    abgeschlossen: outcomes.length,
+    gemergtOhneAenderungswunsch: outcomes.filter((o) => o.status === "merged" && !o.changeRequests).length,
+    gemergtMitAenderungswunsch: outcomes.filter((o) => o.status === "merged" && o.changeRequests > 0).length,
+    verworfen: outcomes.filter((o) => o.status === "closed").length,
+    rueckgabenSchnitt: avg(outcomes.map((o) => o.reworks ?? 0)),
+    zeitBisErgebnisMedianSek: median(outcomes.filter((o) => typeof o.seconds === "number").map((o) => o.seconds as number)),
+  },
+  hoechsteTemperaturC: allRuns.some((r) => typeof r.maxTempC === "number") ? Math.max(...allRuns.map((r) => r.maxTempC ?? -Infinity)) : null,
+  kostenGegenwertUsd: sum(allRuns.map((r) => r.costUsd ?? 0)),
 };
 
 if (process.argv.includes("--json")) { console.log(JSON.stringify(summary, null, 2)); process.exit(0); }
@@ -80,4 +103,14 @@ console.log(`  beim ersten Mal bestanden  ${firstPass} von ${firstAccept.length}
 console.log(`  zurückgegeben              ${summary.abnahme.zurueckgegeben}`);
 console.log(`  nicht bestanden (du entsch.) ${summary.abnahme.nichtBestandenMensch}`);
 console.log(`\nFehlgeschlagen               ${summary.fehlgeschlagen}`);
+if (summary.verloren || summary.pausiert) console.log(`Abgebrochen ohne Wertung     ${summary.verloren} verloren (Neustart) · ${summary.pausiert} pausiert (Login/Limit)`);
+const e = summary.ergebnis;
+console.log(`\nErgebnis                     ${e.abgeschlossen} Aufgaben abgeschlossen`);
+if (e.abgeschlossen) {
+  console.log(`  gemergt ohne Änderungswunsch ${e.gemergtOhneAenderungswunsch} (${pct(e.gemergtOhneAenderungswunsch, e.abgeschlossen)})`);
+  console.log(`  gemergt mit Änderungswunsch  ${e.gemergtMitAenderungswunsch} (${pct(e.gemergtMitAenderungswunsch, e.abgeschlossen)})`);
+  console.log(`  verworfen (PR geschlossen)   ${e.verworfen} (${pct(e.verworfen, e.abgeschlossen)})`);
+  console.log(`  Übernahme bis Ergebnis       Median ${(e.zeitBisErgebnisMedianSek / 3600).toFixed(1).replace(".", ",")} Std. · Rückgaben aus der Abnahme im Schnitt ${e.rueckgabenSchnitt.toFixed(1).replace(".", ",")}`);
+}
+if (summary.hoechsteTemperaturC !== null) console.log(`Höchste Temperatur im Lauf   ${summary.hoechsteTemperaturC} °C`);
 console.log(`Kosten-Gegenwert (API-Preis) ${usd(summary.kostenGegenwertUsd)}  · läuft über dein Abo, zählt gegen dessen Limits\n`);

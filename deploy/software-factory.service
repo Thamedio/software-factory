@@ -3,6 +3,8 @@ Description=Software Factory Runner
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
+# Startet Docker neu, startet auch der Runner neu: Er wertet danach die beendeten Container aus
+PartOf=docker.service
 
 [Service]
 Type=simple

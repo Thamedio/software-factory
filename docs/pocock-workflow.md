@@ -8,10 +8,12 @@ Mit diesem Umbau arbeitet deine Factory nach dem Entwicklungsworkflow von **Matt
 
 - **Lokal mit dir:** `/grill-with-docs` (der Agent fragt dich aus, bis ihr dasselbe meint) und danach `/to-spec`. Die Spec landet als GitHub Issue und bekommt automatisch das Label `factory`. Das ist dein letzter Schritt.
 - **Auf dem Server, ohne dich:**
-  1. **Prüfung:** Ist die Spec vollständig, prüfbar und passt sie zum Stack? Bei Unklarheiten fragt die Factory im Issue nach.
+  1. **Prüfung:** Ist die Spec vollständig, prüfbar und passt sie zum Stack? Bei Unklarheiten fragt die Factory im Issue nach. Bei Freigabe stuft sie das Issue ein: **Risiko** (niedrig, mittel, hoch) und **Pfad** (kurz oder voll). Die Einstufung steht im Freigabe-Kommentar.
   2. **`/to-tickets`:** zerlegt die Spec in Tickets (Sub-Issues mit Abhängigkeiten). Die Zerlegung entscheidet der Agent selbst und schreibt sie zur Info ins Issue.
-  3. **`/implement-spec`:** setzt die Tickets mit Sub-Agents um, testgetrieben, mit `/code-review` am Ende, und öffnet einen Pull Request im Format von Matts Skill `pr`.
-  4. **Abschluss:** Pflicht-Checks auf dem gepushten Stand, dann die **unabhängige Abnahme** durch einen zweiten Agent.
+  3. **`/implement-spec`:** setzt die Tickets mit Sub-Agents um, testgetrieben, und öffnet einen Pull Request im Format von Matts Skill `pr`.
+  4. **Review:** Unabhängige Sub-Agents prüfen den Diff auf Korrektheit und Spec-Treue, Standards, Architektur, Tests und bei Bedarf Sicherheit. Je höher das Risiko, desto mehr Reviewer (einer, zwei oder einer je Blickrichtung). Die Befunde werden behoben, das Ergebnis steht im PR unter „Review“.
+  5. **Abschluss:** Pflicht-Checks auf dem gepushten Stand, dann die **unabhängige Abnahme** durch einen zweiten Agent.
+  - **Kurzpfad:** Bugs und kleine Änderungen überspringen Schritt 2 und 3. `/implement` arbeitet das Issue direkt ab, bei Bugs zuerst mit einem Test, der den Fehler zeigt. Review und Abschluss bleiben.
 - **Am Ende wieder du:** Pull Request prüfen, mergen, danach `/retro` (oder der Verbesserungs-Lauf der Factory).
 
 Voraussetzung: Deine Factory läuft bereits (siehe [hostinger-vps-setup.md](hostinger-vps-setup.md)), und auf deinem Rechner hast du Claude Code und die GitHub CLI (`gh`, ab Version 2.94).
@@ -100,7 +102,7 @@ Auf deinem Rechner:
 
    Das legt `docs/agents/` an und ergänzt deine `CLAUDE.md`. Committe und pushe das.
 
-4. **Optional, aber empfohlen:** eine `CODING_STANDARDS.md` im Projekt. Die liest `/code-review`. Ohne sie prüft das Review nur Matts Grundausstattung an typischen Warnzeichen. Mit jeder `/retro` kommen neue Regeln dazu.
+4. **Optional, aber empfohlen:** eine `CODING_STANDARDS.md` im Projekt. Die liest der Standards-Reviewer. Ohne sie prüft er nur `CLAUDE.md`, `docs/stack.md`, den Nachbarcode und Matts Grundausstattung an typischen Warnzeichen. Mit jeder `/retro` kommen neue Regeln dazu.
 
 ## 5. Benutzen
 
@@ -109,9 +111,9 @@ Im Projekt in Claude Code:
 1. `/grill-with-docs` und beschreib, was du entwickeln willst, mit dem Warum. Beantworte die Fragen, bis ihr euch einig seid. Dabei entstehen `GLOSSARY.md` und bei harten Entscheidungen ADRs unter `docs/adr/`. Commit und push.
 2. `/to-spec` in derselben Session (nicht vorher `/clear`, die Spec entsteht aus dem Gespräch). Die Spec landet als GitHub Issue mit dem Label `factory`.
 
-Ab da arbeitet die Factory. Den Stand siehst du auf dem Board und im Issue. Am Ende bekommst du einen Pull Request mit Vorschau und Abnahmebericht. Prüfen, mergen, dann `/retro`.
+Ab da arbeitet die Factory. Den Stand siehst du auf dem Board und im Issue. Am Ende bekommst du einen Pull Request mit Vorschau und Abnahmebericht (der volle Bericht steht als Kommentar im PR, im Issue nur die Zusammenfassung). Lies im PR zuerst „Hier hinschauen“: Dort steht, ob er Auth/Rechte, Geld, Deploy/CI/Hosting, Datenbank-Schema oder Migrationen, Produktionsdaten, Mailversand oder neue Abhängigkeiten berührt. Prüfen, mergen, dann `/retro`.
 
-Bugs gehen auch ohne Spec: Issue mit Label `factory`, beschreiben, was falsch ist und was du stattdessen erwartest.
+Bugs gehen auch ohne Spec: Issue mit Label `factory`, beschreiben, was falsch ist und was du stattdessen erwartest. Sie laufen über den Kurzpfad.
 
 ## Zurück zum bisherigen Workflow
 
@@ -126,6 +128,10 @@ Der Code des Umbaus bleibt drin, nur der Workflow wechselt.
 
 - **Matts Skills, die nur Menschen starten dürfen** (`/to-tickets`, `/implement-spec`, `/implement`), startet die Factory selbst, jeweils mit eigenem Aufruf und frischem Kontext. Ein Agent kann sie nicht von sich aus aufrufen.
 - **Die Zerlegung in Tickets fragt nicht nach.** In Matts Original segnest du sie im Chat ab. In der Factory entscheidet der Agent und schreibt die Zerlegung nur zur Info ins Issue.
+- **Einstufung:** Risiko `hoch` gilt für Daten, Geld, Auth/Rechte, Migrationen, Nebenläufigkeit und schwer Umkehrbares und erzwingt den vollen Pfad. Ohne Einstufung (ältere Issues) gilt `mittel`/`voll`.
+- **Geschützte Pfade:** Die Factory ändert nie etwas unter `.factory/`. Braucht ein Issue das (z. B. ein neuer Prüfbefehl), fragt sie nach, und du änderst es selbst. Einen PR, der dort trotzdem etwas ändert, nimmt der Runner nicht an.
+- **Tests werden nicht verbogen:** Bestehende Tests abschwächen oder überspringen, um grün zu werden, ist verboten und ein Muss-Befund im Review.
+- **Repos ohne Oberfläche** (kein `dev` in `.factory/setup.json`): Die Abnahme prüft die Szenarien per Aufruf statt im Browser, Screenshots entfallen.
 - **Tickets bekommen kein Factory-Label.** Sie werden zusammen mit ihrer Spec in einem Lauf umgesetzt und beim Merge des Pull Requests geschlossen.
 - **Limits:** Sub-Agents arbeiten parallel. Das geht schneller, verbraucht aber auch schneller deine Claude-Limits.
 - **Getestet:** Ubuntu 24.04 auf einem Hostinger KVM 2, Next.js-Projekt, Spec mit einem Ticket. Größere Specs mit vielen Tickets sind vorgesehen, aber noch wenig erprobt.

@@ -5,7 +5,7 @@ Baut auf den Skills aus [mattpocock/skills](https://github.com/mattpocock/skills
 ## Aufgabenteilung
 
 - **Du (lokal mit Claude Code):** einmal pro Repo `/setup-matt-pocock-skills` (GitHub als Tracker, das Label für `ready-for-agent` heißt `factory`). Pro Feature: `/grill-with-docs` → `/to-spec`. Die Spec landet als GitHub Issue und bekommt automatisch das Label `factory`. Damit übernimmt die Factory.
-- **Factory (auf dem Server, ohne dich):** Prüfung der Spec, `/to-tickets` (Tickets als Sub-Issues), `/implement-spec` (inkl. `/code-review`), Pull Request, unabhängige Abnahme.
+- **Factory (auf dem Server, ohne dich):** Prüfung der Spec mit Einstufung (Risiko, Pfad), `/to-tickets` (Tickets als Sub-Issues), `/implement-spec`, aufgefächertes Review durch Subagenten, Pull Request, unabhängige Abnahme. Bugs und kleine Änderungen gehen den Kurzpfad ohne Zerlegung.
 - **Du:** Pull Request prüfen, mergen, danach `/retro` bzw. der Verbesserungs-Lauf der Factory.
 
 ## Ablage
@@ -14,16 +14,21 @@ Baut auf den Skills aus [mattpocock/skills](https://github.com/mattpocock/skills
 - **Tickets:** Sub-Issues des Spec-Issues mit nativen Abhängigkeiten („blocked by“). Kein Label `factory` an Tickets.
 - **Domänen-Doku:** `GLOSSARY.md` und `docs/adr/` im Repo (entstehen beim Grillen).
 - **Konfiguration für die Skills:** `docs/agents/*.md` im Repo (von `/setup-matt-pocock-skills`).
-- **Stack und Prüfbefehle:** weiterhin `docs/stack.md` und `.factory/setup.json`.
+- **Stack und Prüfbefehle:** weiterhin `docs/stack.md` und `.factory/setup.json`. `.factory/` ist geschützt: Ein PR, der dort etwas ändert, wird nicht angenommen.
+- **Im Container, außerhalb des Repos:** `/work/triage.json` (Einstufung aus der Prüfung), `/work/review.md` (Ergebnis des Reviews).
 
 ## Zuordnung zu den Factory-Phasen
 
-- **Prüfung** (eigener Lauf, entwickelt nichts): Ist das Issue eine vollständige Spec bzw. ein klarer Bug? Testbar, widerspruchsfrei, im Stack? Bei Freigabe Testszenarien nach `/scenarios/scenarios.md` (außerhalb des Repos).
+- **Prüfung** (eigener Lauf, entwickelt nichts): Ist das Issue eine vollständige Spec bzw. ein klarer Bug? Testbar, widerspruchsfrei, im Stack? Bei Freigabe Testszenarien nach `/scenarios/scenarios.md` (außerhalb des Repos) und die **Einstufung** per `factory-report approved … --risk niedrig|mittel|hoch --path kurz|voll`. Sie landet in `/work/triage.json`; fehlt die Datei, gilt `mittel`/`voll`.
 - **Bau** (die Factory ruft die Skills nacheinander auf, jeder Schritt mit frischem Kontext):
   1. Schritt **Architektur** → `/to-tickets` (ohne Rückfrage an den Menschen; Zerlegung als Info-Kommentar ins Spec-Issue)
-  2. Schritt **Umsetzung** → `/implement-spec` auf dem Branch `factory/<nummer>` (Sub-Agents, `/tdd`, `/code-review`), Entwurfs-PR
-  3. Schritt **Tests** → Abschluss: `factory-verify` auf dem gepushten Stand, PR-Text nach `/pr`, Meldung `built`
-- **Abnahme** (eigener Lauf, neuer Agent): Spec-Issue, Akzeptanzkriterien der Tickets und Testszenarien im Browser prüfen. Bestanden → **Review**, sonst zurück in den Bau (max. 2 Runden, danach Review mit „Abnahme nicht bestanden“).
-- **Rückgabe, Änderungswunsch, erneuter Versuch:** `/implement` mit den Befunden auf demselben Branch, dann wieder Abschluss.
+  2. Schritt **Umsetzung** → `/implement-spec` auf dem Branch `factory/<nummer>` (Sub-Agents, `/tdd`), Entwurfs-PR. Bei genau einem Ticket ohne Worktree und Merger.
+  3. **Review** am Ende der Umsetzung (`steps/review.md`, ersetzt `/code-review`): Subagenten mit frischem Kontext lesen den Diff gegen `origin/<Standard-Branch>` mit den Blickrichtungen Korrektheit/Spec-Treue, Standards, Architektur (`codebase-design`), Tests und bei Bedarf Sicherheit. Risiko niedrig → ein Reviewer, mittel → zwei, hoch → einer je Blickrichtung. Muss-Befunde werden behoben, das Ergebnis steht in `/work/review.md` (erste Zeile `REVIEW: <Zahl> Befunde, <Zahl> behoben`). Ohne diese Datei kein `built`.
+  4. Schritt **Tests** → Abschluss: `factory-verify` auf dem gepushten Stand, PR-Text nach `/pr` mit den Abschnitten „Review“ und „Hier hinschauen“, Meldung `built`
+- **Kurzpfad** (`path: kurz`, Bugs und kleine Änderungen): statt Schritt 1 und 2 `/implement` mit `steps/bug.md`, direkt auf `factory/<nummer>`, bei Bugs erst ein roter Test. Review und Abschluss wie oben.
+- **Abnahme** (eigener Lauf, neuer Agent): Spec-Issue, Akzeptanzkriterien der Tickets und Testszenarien prüfen, im Browser oder bei Repos ohne Oberfläche per Aufruf. Der volle Bericht steht im PR, im Issue nur die Zusammenfassung. Bestanden → **Review**, sonst zurück in den Bau (max. 2 Runden, danach Review mit „Abnahme nicht bestanden“).
+- **Rückgabe, Änderungswunsch:** `/implement` mit den Befunden auf demselben Branch, wieder mit Review, dann Abschluss.
+- **Erneuter Versuch nach einem Fehler:** derselbe Weg wie beim ersten Lauf; war die Umsetzung schon fertig (offener PR auf dem ausgecheckten Stand, sauberer Arbeitsbaum), direkt der Abschluss.
+- **Antwort auf eine Rückfrage:** mit offenem PR `/implement`, ohne PR weiter wie ein neuer Lauf.
 
 Stack-Regeln: `/factory/workflows/starter-kit/stacks/<name>.md` (laut `docs/stack.md`).

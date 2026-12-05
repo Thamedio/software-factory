@@ -6,7 +6,11 @@ Du läufst unbeaufsichtigt in der Software Factory. Spec = das Issue oben, Ticke
 - Öffne dann einen **Entwurfs-PR** von `factory/$ISSUE` gegen `$FACTORY_DEFAULT_BRANCH`. Im PR-Text stehen `Closes #$ISSUE` und je Ticket `Closes #<ticket>`. Schreibe den PR-Text nach dem Skill `pr`.
 - Gibt es schon einen offenen PR für `factory/$ISSUE`, nutze ihn weiter.
 - Arbeite **nur offene Tickets** ab. Bereits erledigte (geschlossene) Tickets nicht erneut umsetzen.
+- **Genau ein offenes Ticket:** kein Worktree, kein Ticket-Branch, kein Merger. Ein Implementer arbeitet direkt auf `factory/$ISSUE` im Repo-Ordner. Push und Entwurfs-PR nach seinem ersten Commit.
+- **Nähte für `tdd`:** Es bestätigt niemand. Die „Testing Decisions“ der Spec gelten als vereinbart und bestätigt. Fehlen sie, nimm die höchste vorhandene Naht, die das Verhalten erreicht, und nenne sie im PR. Keine neue Naht ohne zweiten Adapter.
+- **Jeder Implementer bekommt mit** (er sieht das Playbook nicht): die Naht-Regel, `.factory/` nie ändern, bestehende Tests nie abschwächen, überspringen oder verbiegen, nur das Ticket umsetzen.
 - Halte dich an `docs/stack.md` und die Stack-Regeln unter `/factory/workflows/starter-kit/stacks/`.
+- **Review:** Statt Schritt 7 des Skills (`code-review`) läuft das Review der Factory. Sind alle Tickets auf `factory/$ISSUE`, lies `/factory/workflows/pocock/steps/review.md` und führe es vollständig aus. Vergleichspunkt `origin/$FACTORY_DEFAULT_BRANCH`, Spec ist #$ISSUE. Die Muss-Befunde behebt wie im Skill ein einzelner frischer Implementer.
 - **Nie mergen in den Standard-Branch.** Kein `gh pr merge`, kein Auto-Merge. Merges zwischen Ticket-Branches und dem Integrations-Branch sind erlaubt.
 - Den Entwurfs-PR **noch nicht** als bereit markieren. Das macht der Abschluss-Schritt nach den Pflicht-Checks.
 - Schließe Tickets nicht von Hand. Sie schließen sich beim Merge des PRs.

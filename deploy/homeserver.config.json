@@ -10,6 +10,18 @@
   "containerCpus": "3",
   "network": "sf-net",
   "allowedUsers": ["Thamedio"],
+  "protectedPaths": [".factory/"],
+  "pauseMinutes": 30,
+  "notify": {
+    "url": "http://127.0.0.1:8090/cortex",
+    "tokenEnv": "NTFY_TOKEN"
+  },
+  "guard": {
+    "tempPath": "/sys/class/thermal/thermal_zone2/temp",
+    "maxTempC": 70,
+    "maxLoad": 6
+  },
+  "repoOverrides": {},
   "factoryRepo": "",
   "improve": {
     "everyDays": 0

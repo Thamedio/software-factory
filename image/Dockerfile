@@ -26,10 +26,13 @@ COPY playbooks/improve.md /factory/improve.md
 COPY workflows/ /factory/workflows/
 RUN chmod +x /usr/local/bin/factory-* /factory/entrypoint.sh /factory/preview.sh /factory/improve.sh
 
-# Claude Code als normaler Nutzer installieren (offizieller Installer)
+# Claude Code als normaler Nutzer installieren (offizieller Installer).
+# Der Installer nimmt als Argument stable, latest oder eine feste Version (z. B. 2.1.337).
+# Festen Stand bauen: docker build --build-arg CLAUDE_CODE_VERSION=2.1.337 …
+ARG CLAUDE_CODE_VERSION=latest
 USER pwuser
 ENV HOME=/home/pwuser
-RUN curl -fsSL https://claude.ai/install.sh | bash
+RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "$CLAUDE_CODE_VERSION"
 # Python-Projekte: uv (verwaltet Python-Versionen und Pakete selbst)
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH=/home/pwuser/.local/bin:$PATH

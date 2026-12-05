@@ -8,6 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { loadavg } from "node:os";
 
 export type Config = {
   repos: string[];
@@ -36,11 +37,22 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /** Pfad-Präfixe, die ein Bau-PR nicht ändern darf (Prüfvorgaben, Dockerfile). Standard: [".factory/"] */
+  protectedPaths?: string[];
+  /** Benachrichtigung per ntfy: POST an die URL (inkl. Thema). tokenEnv = Name der Umgebungsvariable mit dem Zugangstoken */
+  notify?: { url: string; tokenEnv?: string };
+  /** Pause für neue Starts, wenn ein Fehler alle Läufe trifft (Login abgelaufen, Limit erreicht). Standard: 30 */
+  pauseMinutes?: number;
+  /** Schutz des Servers: kein neuer Start über dieser Temperatur bzw. Last (1-Minuten-Mittel). Fehlende Temperatur-Datei oder Schwelle 0 = Schutz aus */
+  guard?: { tempPath?: string; maxTempC?: number; maxLoad?: number };
+  /** Abweichende Werte für einzelne Repos */
+  repoOverrides?: { [repo: string]: RepoOverride };
 };
+export type RepoOverride = { model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; oomKilled?: boolean };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -69,6 +81,7 @@ let CONTAINER_UID = 1001; // Nutzer im Job-Image, wird beim Start aus dem Image 
 /** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
 let FACTORY_LOGIN = "";
 export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
+export const setContainerUid = (uid: number) => { CONTAINER_UID = uid; }; // für Tests
 
 function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
@@ -79,11 +92,35 @@ export function loadConfig(path = CONFIG_PATH): Config {
   return {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
-    containerMemory: "3g", maxReworks: 2, ...c,
+    containerMemory: "3g", maxReworks: 2, pauseMinutes: 30, protectedPaths: [".factory/"], ...c,
   };
 }
 
-async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
+/** Config für ein Repo: allgemeine Werte, überschrieben durch repoOverrides. */
+export function cfgFor(cfg: Config, repo: string): Config {
+  const o = cfg.repoOverrides?.[repo];
+  if (!o) return cfg;
+  const out = { ...cfg };
+  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
+  return out;
+}
+
+/** Name der Umgebungsvariable mit dem Token für genau ein Repo, z. B. GH_TOKEN_THAMEDIO_MOCAQ. */
+export const repoTokenEnv = (repo: string) => `GH_TOKEN_${repo.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+/** Eigenes Token dieses Repos, falls gesetzt. Sonst gilt die Anmeldung der GitHub CLI. */
+export const repoToken = (repo?: string) => (repo && process.env[repoTokenEnv(repo)]) || undefined;
+/** Zu welchem Repo gehört ein gh-Aufruf? (-R besitzer/repo, repos/besitzer/repo/… oder eine GitHub-URL) */
+export function ghRepoOf(args: string[]): string | undefined {
+  const r = args.indexOf("-R");
+  if (r >= 0 && args[r + 1]) return args[r + 1];
+  for (const a of args) {
+    const m = a.match(/^\/?repos\/([^/\s]+\/[^/\s]+)(?:\/|$)/) ?? a.match(/^https:\/\/github\.com\/([^/\s]+\/[^/\s]+)(?:\/|$)/);
+    if (m) return m[1];
+  }
+  return undefined;
+}
+
+async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number; both?: boolean } = {}): Promise<string> {
   const proc = Bun.spawn(cmd, {
     stdin: opts.input !== undefined ? new Blob([opts.input]) : "ignore",
     stdout: "pipe", stderr: "pipe",
@@ -97,10 +134,14 @@ async function run(cmd: string[], opts: { input?: string; env?: Record<string, s
   ]).finally(() => clearTimeout(timer));
   if (timedOut) throw new Error(`${cmd.slice(0, 3).join(" ")}: Zeitlimit überschritten`);
   if (code !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")}: ${err.trim() || out.trim()}`);
-  return out;
+  return opts.both ? out + err : out;
 }
-const gh = (args: string[], input?: string) => run(["gh", ...args], { input });
-const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number) => run(["docker", ...args], { env, timeoutMs });
+// Aufrufe zu einem Repo mit eigenem Token (GH_TOKEN_<OWNER>_<REPO>) laufen mit diesem Token
+const gh = (args: string[], input?: string) => {
+  const token = repoToken(ghRepoOf(args));
+  return run(["gh", ...args], { input, env: token ? { GH_TOKEN: token } : undefined });
+};
+const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number, both?: boolean) => run(["docker", ...args], { env, timeoutMs, both });
 
 // ---------- Dateien aus Job-Ordnern ----------
 // Der Container kann in seinem Job-Ordner beliebige Dateien anlegen, auch Symlinks auf Dateien des Servers.
@@ -142,19 +183,51 @@ export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/\btk_[A-Za-z0-9]{20,}\b/g, "[Zugangsdaten entfernt]")
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN(?:_[A-Z0-9_]+)?|GITHUB_TOKEN|NTFY_TOKEN)=\S+/g, "$1=[entfernt]");
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number };
+/** Laufzeitfenster eines Containers. `void` = abgebrochen ohne Ergebnis (verloren, Sicherungsschalter). */
+export type RunWindow = { start: string; end?: string; phase: Phase; mode: string; void?: boolean };
+type IssueState = {
+  lostRetries?: number;
+  /** Laufzeitfenster aller Container dieses Issues (die letzten 50) */
+  runs?: RunWindow[];
+  /** Unterbrochener Lauf: im selben Modus fortsetzen. free = ohne lostRetries zu verbrauchen (Sicherungsschalter) */
+  resume?: { phase: Phase; mode: Mode; free?: boolean };
+  /** Grund, aus dem der Runner den Container beendet hat (übersteht einen zweiten Auswertungsversuch) */
+  kill?: { startedAt: string; reason: string };
+  /** StartedAt des zuletzt fertig ausgewerteten Containers: Auswertung nie doppelt */
+  finished?: string;
+  /** Schon erfasstes Ergebnis ohne Merge, z. B. "closed:12" */
+  outcome?: string;
+};
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
 }
 function setState(cfg: Config, repo: string, n: number, s: IssueState) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-  writeFileSync(stateFile(cfg, repo, n), JSON.stringify(s));
+  // Die Laufzeitfenster überleben jedes Zurücksetzen: an ihnen hängt, welche Kommentare vom Agenten stammen
+  const runs = s.runs ?? getState(cfg, repo, n).runs;
+  writeFileSync(stateFile(cfg, repo, n), JSON.stringify({ ...s, ...(runs ? { runs } : {}) }));
+}
+
+/** Schließt offene Laufzeitfenster (Container beendet oder verschwunden). */
+export function closeRuns(runs: RunWindow[] | undefined, end: string, voided = false): RunWindow[] {
+  return (runs ?? []).map((r) => (r.end ? r : { ...r, end, ...(voided ? { void: true } : {}) }));
+}
+const RUN_TOLERANCE_MS = 10_000; // Uhren von Server und GitHub laufen nicht exakt gleich
+/** Fällt der Zeitpunkt in ein Laufzeitfenster? Ein offenes Fenster reicht bis jetzt. */
+export function inRunWindow(runs: RunWindow[] | undefined, createdAt: string): boolean {
+  const t = Date.parse(createdAt);
+  if (!Number.isFinite(t)) return false;
+  return (runs ?? []).some((r) => {
+    const start = Date.parse(r.start), end = r.end ? Date.parse(r.end) : Infinity;
+    return t >= start - RUN_TOLERANCE_MS && t <= end;
+  });
 }
 
 // ---------- GitHub ----------
@@ -200,12 +273,22 @@ export function reworksSinceApproval(issue: Issue): number {
   return n;
 }
 
-/** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
-export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
+/**
+ * Kommentar des Agenten ohne Marker: Die Factory arbeitet unter dem Login des Menschen. Was dieser Login
+ * schreibt, während ein Container läuft, stammt vom Agenten und ist keine Antwort des Menschen.
+ */
+export const isAgentComment = (c: Comment, runs?: RunWindow[]) =>
+  !!FACTORY_LOGIN && loginOf(c) === FACTORY_LOGIN && !c.body.includes(MARK) && inRunWindow(runs, c.createdAt);
+
+/** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. `runs` = Laufzeitfenster der Container. */
+export function humanCommentsSinceFactory(cfg: Config, issue: Issue, runs?: RunWindow[]): Comment[] {
   let last = -1;
   issue.comments.forEach((c, i) => { if (isFactoryComment(c)) last = i; });
-  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
+  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)) && !isAgentComment(c, runs));
 }
+
+/** Gab es je eine Freigabe durch die Prüfung? Ohne sie startet nie ein Bau. */
+export const hasApproval = (issue: Issue) => issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}approved:`));
 
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
   const args = ["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json"];
@@ -221,6 +304,125 @@ async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
 async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
   const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state"]));
   return prs[0] as { number: number; url: string; state: string } | undefined;
+}
+
+type Pr = { number: number; url: string; state: string; mergedAt?: string | null; closedAt?: string | null };
+/** Ergebnis eines Issues aus allen PRs seines Branches: gemergt, verworfen (alle geschlossen) oder noch offen (null). */
+export function prOutcome(prs: Pr[]): { status: "merged" | "closed"; pr: Pr } | null {
+  const merged = prs.find((p) => p.state === "MERGED");
+  if (merged) return { status: "merged", pr: merged };
+  if (prs.some((p) => p.state === "OPEN")) return null;
+  const closed = prs.find((p) => p.state === "CLOSED");
+  return closed ? { status: "closed", pr: closed } : null;
+}
+
+/** Metrikzeile zum Ergebnis einer Aufgabe: Wie viel Nacharbeit war nötig, wie lange hat es gedauert? */
+export function outcomeMetric(cfg: Config, repo: string, issue: Issue, runs: RunWindow[] | undefined, outcome: { status: "merged" | "closed"; pr: Pr }, now = new Date()) {
+  const real = (runs ?? []).filter((r) => !r.void);
+  const claimed = issue.comments.find((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))?.createdAt ?? runs?.[0]?.start;
+  const end = Date.parse(outcome.pr.mergedAt ?? outcome.pr.closedAt ?? "") || now.getTime();
+  const seconds = claimed ? Math.round((end - Date.parse(claimed)) / 1000) : NaN;
+  return {
+    t: now.toISOString(), repo, issue: issue.number, phase: "outcome", status: outcome.status,
+    changeRequests: real.filter((r) => r.mode === "change-request").length,
+    reworks: issue.comments.filter((c) => isFactoryComment(c) && c.body.includes(`${MARK}rework:`)).length,
+    seconds: Number.isFinite(seconds) && seconds >= 0 ? seconds : null, model: cfgFor(cfg, repo).model,
+  };
+}
+
+// ---------- Benachrichtigung (ntfy, optional) ----------
+
+/** Kopfzeilen dürfen nur ASCII enthalten: Umlaute nach RFC 2047 verpacken (ntfy versteht das). */
+const headerText = (s: string) => (/^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, "utf8").toString("base64")}?=`);
+
+/** Schickt eine Meldung. Ein Fehler hier darf nie einen Lauf stören: nur loggen. */
+export async function notify(cfg: Config, title: string, text: string, opts: { high?: boolean; url?: string } = {}): Promise<void> {
+  if (!cfg.notify?.url) return;
+  try {
+    const headers: Record<string, string> = { Title: headerText(title) };
+    if (opts.high) headers.Priority = "high";
+    if (opts.url) headers.Click = opts.url;
+    const token = cfg.notify.tokenEnv ? process.env[cfg.notify.tokenEnv] : undefined;
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(cfg.notify.url, { method: "POST", headers, body: text, signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) log("notify:error", { error: `HTTP ${res.status}` });
+  } catch (e) {
+    log("notify:error", { error: redact(String(e)) });
+  }
+}
+
+/** Meldung zu einem Issue: Repo#Nr, Titel, Stand, Link. */
+async function notifyIssue(cfg: Config, repo: string, n: number, stand: string, opts: { high?: boolean; title?: string; url?: string } = {}) {
+  if (!cfg.notify?.url) return;
+  let { title, url } = opts;
+  if (title === undefined) {
+    try { ({ title, url } = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "title,url"]))); } catch {}
+  }
+  url = url || `https://github.com/${repo}/issues/${n}`;
+  const short = stand.split("\n")[0].slice(0, 80);
+  await notify(cfg, `Software-Fabrik: ${short}`, `${repo}#${n} ${title ?? ""}`.trim() + `\n${stand.slice(0, 300)}\n${url}`, { high: opts.high, url });
+}
+
+// ---------- Schutz des Servers und Sicherungsschalter ----------
+
+/** Temperatur in °C aus einer sysfs-Datei (Milligrad). Fehlende oder unlesbare Datei = null. */
+export function readTempC(path?: string): number | null {
+  if (!path) return null;
+  try {
+    const v = Number(readFileSync(path, "utf8").trim());
+    if (!Number.isFinite(v)) return null;
+    return v > 1000 ? v / 1000 : v;
+  } catch { return null; }
+}
+
+/** Warum gerade kein Lauf starten darf (Temperatur, Last), sonst null. */
+export function guardReason(guard: Config["guard"], tempC: number | null, load: number | null): { kind: string; text: string } | null {
+  if (!guard) return null;
+  if (guard.maxTempC && tempC !== null && tempC > guard.maxTempC) return { kind: "temp", text: `Temperatur ${tempC.toFixed(0)} °C über ${guard.maxTempC} °C` };
+  if (guard.maxLoad && load !== null && load > guard.maxLoad) return { kind: "load", text: `Last ${load.toFixed(1)} über ${guard.maxLoad}` };
+  return null;
+}
+
+/** Höchste Temperatur je laufendem Container, je Durchlauf fortgeschrieben (nur im Speicher). */
+const runTemps = new Map<string, number>();
+export function trackTemp(c: { repo: string; issue: number }, tempC: number | null) {
+  if (tempC === null) return;
+  const key = `${c.repo}#${c.issue}`;
+  runTemps.set(key, Math.max(runTemps.get(key) ?? -Infinity, tempC));
+}
+
+/**
+ * Trifft dieser Fehler alle Läufe (Login abgelaufen, Limit erreicht, kein Guthaben)? Erkennbar daran, dass
+ * der Lauf gar nicht erst gearbeitet hat: höchstens ein Schritt, keine Kosten, und der Fehltext nennt den Grund.
+ */
+export function isGlobalFailure(result: { num_turns?: number; total_cost_usd?: number } | null | undefined, text: string): boolean {
+  if ((result?.num_turns ?? 0) > 1 || (result?.total_cost_usd ?? 0) > 0) return false;
+  return /(?:API Error:?|HTTP|status(?: code)?)\s*401\b|authenticat|oauth|invalid api key|run \/login|rate.?limit|usage.?limit|limit reached|hit your limit|\bcredit/i.test(text);
+}
+
+/** Sicherungsschalter: bis wann keine neuen Läufe starten. Nur im Speicher, ein Dienst-Neustart hebt die Pause auf. */
+let pausedUntil = 0;
+let lastHold: string | null = null;
+export const pauseStarts = (cfg: Config, now = Date.now()) => { pausedUntil = now + (cfg.pauseMinutes ?? 30) * 60_000; return pausedUntil; };
+export const resetPause = () => { pausedUntil = 0; lastHold = null; }; // für Tests
+
+/** Darf gerade ein neuer Lauf starten? Liefert sonst den Grund. Loggt nur, wenn sich der Zustand ändert. */
+export function startHold(cfg: Config, tempC: number | null, load: number | null, now = Date.now()): string | undefined {
+  const hold = now < pausedUntil
+    ? { kind: "pause", text: `Sicherungsschalter: Pause bis ${new Date(pausedUntil).toISOString()}` }
+    : guardReason(cfg.guard, tempC, load);
+  if ((hold?.kind ?? null) !== lastHold) {
+    log(hold ? "start:hold" : "start:free", hold ? { reason: hold.text } : { after: lastHold });
+    lastHold = hold?.kind ?? null;
+  }
+  return hold?.text;
+}
+
+/** Reihenfolge der Repos: beginnt nach dem zuletzt bedienten, damit kein Repo die anderen aushungert. */
+let lastServedRepo = "";
+export function repoOrder(repos: string[], last = lastServedRepo): string[] {
+  const i = repos.indexOf(last);
+  return i < 0 ? [...repos] : [...repos.slice(i + 1), ...repos.slice(0, i + 1)];
 }
 
 // ---------- Board (GitHub Projects, optional) ----------
@@ -312,6 +514,7 @@ async function listContainers(): Promise<Container[]> {
       mode: info.Config.Labels["sf.mode"] ?? "new",
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
+      oomKilled: info.State.OOMKilled === true,
     });
   }
   return result;
@@ -326,8 +529,10 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
   };
   // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
+  const runs = getState(cfg, repo, issue.number).runs;
   const comments = issue.comments.map((c) => {
     const who = loginOf(c) || "unbekannt";
+    if (isAgentComment(c, runs)) return `### Factory-Agent · ${c.createdAt}\n${c.body}`;
     if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
     if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Kommentar ausgeblendet: ${who} ist für die Factory nicht berechtigt. Nicht beachten.)_`;
     return `### ${who} · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
@@ -370,12 +575,18 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
   return tag;
 }
 
-async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string) {
+/** Startet den Container für einen Lauf. false = Start gescheitert, das Issue steht dann auf „Fehlgeschlagen". */
+async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string): Promise<boolean> {
+  const rc = cfgFor(cfg, repo);
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
+  // Reste des Vorlaufs weg, sonst wertet finish() nach einem frühen Abbruch das alte Ergebnis aus.
+  // triage.json gehört der Prüfung und bleibt für Bau und Abnahme liegen.
+  const stale = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "claude-version.txt",
+    ...(phase === "build" && mode !== "retry" ? ["review.md"] : []), ...(phase === "check" ? ["triage.json"] : [])];
+  for (const f of stale) rmSync(join(dir, f), { force: true, recursive: true });
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
@@ -391,68 +602,167 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await setStage(repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
-  const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
-  await docker(["rm", "-f", name]).catch(() => {});
-  await docker([
-    "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-    ...agentLimits(cfg),
-    "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
-    "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
-    "-v", `${dir}:/work`, ...scenarioMount,
-    await imageFor(cfg, repo),
-  ], { GH_TOKEN: ghToken });
+  // Laufzeitfenster festhalten: Kommentare des Factory-Logins in diesem Fenster stammen vom Agenten
+  const started = new Date().toISOString();
+  const st = getState(cfg, repo, issue.number);
+  setState(cfg, repo, issue.number, { ...st, resume: undefined, kill: undefined, runs: [...closeRuns(st.runs, started), { start: started, phase, mode }].slice(-50) });
+  try {
+    const ghToken = repoToken(repo) ?? (await gh(["auth", "token"])).trim();
+    const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
+    await docker(["rm", "-f", name]).catch(() => {});
+    await docker([
+      "run", "-d", "--name", name,
+      "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
+      ...agentLimits(rc),
+      "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
+      "-e", `MODEL=${rc.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
+      "-e", `JOB_TIMEOUT_MINUTES=${rc.jobTimeoutMinutes}`,
+      "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
+      "-v", `${dir}:/work`, ...scenarioMount,
+      await imageFor(cfg, repo),
+    ], { GH_TOKEN: ghToken });
+  } catch (e) {
+    // Start gescheitert (Image, Docker): sofort melden, statt ein Label ohne Container stehen zu lassen
+    const text = redact(String(e)).replace(/```/g, "'''").slice(-1500);
+    log("job:start-failed", { repo, issue: issue.number, phase, mode, error: text });
+    await docker(["rm", "-f", name]).catch(() => {});
+    const now = getState(cfg, repo, issue.number);
+    setState(cfg, repo, issue.number, { ...now, runs: closeRuns(now.runs, new Date().toISOString(), true) });
+    await setStage(repo, issue, "failed");
+    await syncBoard(cfg, issue.url, "failed");
+    await comment(repo, issue.number, `failed:${phase}`,
+      "### ⚠️ Der Lauf konnte nicht gestartet werden\n\n**Grund:**\n```\n" + text + "\n```\n\n" +
+      `_Schreib einen Kommentar, dann versucht die Factory es erneut._`);
+    await notifyIssue(cfg, repo, issue.number, "Fehlgeschlagen: Der Lauf konnte nicht gestartet werden", { high: true, title: issue.title, url: issue.url });
+    return false;
+  }
+  lastServedRepo = repo;
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+  return true;
+}
+
+/** Erste Datei der Liste, die unter einem geschützten Präfix liegt. */
+export function protectedFile(files: string[], prefixes: string[]): string | undefined {
+  return files.map((f) => f.trim()).find((f) => f && prefixes.some((p) => p && f.startsWith(p)));
 }
 
 /** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
-async function checkBuild(repo: string, issue: number, dir: string, prUrl?: string): Promise<string | null> {
+async function checkBuild(cfg: Config, repo: string, issue: number, dir: string, prUrl?: string): Promise<string | null> {
   const verify = readJobJson(join(dir, "verify.json"));
   if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) {
     return "Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).";
+  }
+  // Workflow pocock: Der Bau gilt erst als fertig, wenn der Review-Schritt sein Ergebnis hinterlegt hat
+  if (cfg.workflow === "pocock" && !/^\uFEFF?REVIEW: \d+ Befunde, \d+ behoben[ \t]*(\r?\n|$)/.test(readJobFile(join(dir, "review.md")) ?? "")) {
+    return "Der Bau hat kein Review hinterlegt (`/work/review.md` fehlt oder beginnt nicht mit `REVIEW: <Zahl> Befunde, <Zahl> behoben`).";
   }
   let head = "";
   try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch {}
   if (!head) return `Der Branch \`factory/${issue}\` wurde nicht gepusht.`;
   if (verify.sha !== head) return `Die Checks liefen auf \`${String(verify.sha).slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
-  if (prUrl) {
+  const protectedPaths = cfg.protectedPaths ?? [".factory/"];
+  // Geprüft wird der PR des Branches, nicht die URL, die der Agent gemeldet hat
+  const pr = prUrl ? await findPr(repo, issue, "open").catch(() => undefined) : undefined;
+  if (prUrl && !pr && protectedPaths.length) return `Zum Branch \`factory/${issue}\` gibt es keinen offenen Pull Request, die geschützten Pfade sind damit ungeprüft.`;
+  if (prUrl && pr) {
     try {
-      const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n");
+      const files = (await gh(["api", `repos/${repo}/pulls/${pr.number}/files`, "--paginate", "--jq", ".[] | .filename, (.previous_filename // empty)"])).split("\n");
       const spec = files.find((f) => /^features\/[^/]+\/spec\.md$/.test(f.trim()));
       if (spec) return `Der Pull Request ändert die Spec \`${spec.trim()}\`. Die Spec ist der Vertrag und darf nur vom Menschen geändert werden.`;
-    } catch {}
+      const prot = protectedFile(files, protectedPaths);
+      if (prot) return `Der Pull Request ändert die geschützte Datei \`${prot}\`. Dateien unter ${protectedPaths.map((p) => `\`${p}\``).join(", ")} (Prüfvorgaben, Umgebung) darf nur der Mensch ändern.`;
+    } catch (e) {
+      // Ein Schutz, der bei einem Lesefehler still entfällt, ist keiner
+      if (protectedPaths.length) return `Die geänderten Dateien des Pull Requests ließen sich nicht lesen, die geschützten Pfade sind damit ungeprüft: ${redact(String(e)).slice(0, 300)}`;
+    }
+  } else if (!prUrl && protectedPaths.length) {
+    return "Der Bau hat keinen Pull Request gemeldet, die geschützten Pfade sind damit ungeprüft.";
   }
   return null;
 }
 
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
+  const rc = cfgFor(cfg, c.repo);
   const dir = jobDir(cfg, c.repo, c.issue);
+  let st = getState(cfg, c.repo, c.issue);
+  // Schon ausgewertet, nur der Container ließ sich nicht entfernen: nichts doppelt schreiben
+  if (st.finished && st.finished === c.startedAt) { await docker(["rm", "-f", c.name]).catch(() => {}); return; }
+  // Grund des Runners festhalten: Scheitert die Auswertung an GitHub, kennt ihn der nächste Versuch noch
+  if (reason) { st = { ...st, kill: { startedAt: c.startedAt, reason } }; setState(cfg, c.repo, c.issue, st); }
+  else if (st.kill && st.kill.startedAt === c.startedAt) reason = st.kill.reason;
+
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   let result: any = {};
   const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
-  try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
+  try { result = JSON.parse(tail.trim().split("\n").pop() ?? "") ?? {}; } catch {}
 
   const endStates: Record<Phase, string[]> = {
     check: ["approved", "question", "rejected", "failed"],
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
+  const reported = !!(status.status && endStates[c.phase].includes(status.status));
   let problem = reason ?? null;
-  if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
+  if (!problem && !reported) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
-  if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
-  const ended = !problem;
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
+  if (problem && !reason && c.oomKilled) problem = `Der Container hat sein Speicherlimit (${rc.containerMemory}) überschritten und wurde beendet (OOMKilled).`;
+  if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(cfg, c.repo, c.issue, dir, status.pr);
 
+  const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
+  // Ausgabe des Containers sichern, bevor er entfernt wird: zeigt auch Fehler vor dem Start von Claude Code
+  const dockerTail = problem
+    ? redact((await docker(["logs", "--tail", "30", c.name], undefined, 30_000, true).catch(() => "")).slice(-3000)).trim()
+    : "";
+  const errText = [typeof result.result === "string" ? redact(result.result.slice(-1500)) : "", errTail, dockerTail].filter(Boolean).join("\n");
+  // Kein Ergebnis, aber nicht die Schuld dieses Laufs: Sicherungsschalter (trifft alle Läufe) oder verloren (Docker-/Server-Neustart)
+  const noResult = !reason && !reported && !c.oomKilled;
+  // Nur Text von Claude selbst: Zeilen des Entrypoints und Docker-Logs nennen Repo, Issue-Nummer und Sekunden und träfen das Muster zufällig
+  const claudeText = [typeof result.result === "string" ? result.result.slice(-1500) : "",
+    errTail.split("\n").filter((l) => !l.startsWith("[factory]")).join("\n")].join("\n");
+  const paused = noResult && isGlobalFailure(result, claudeText);
+  const lost = noResult && !paused && (c.exitCode === 137 || c.exitCode === 143);
+  const ended = !problem;
+  const metricStatus = paused ? "paused" : lost ? "lost" : ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
+
+  // 1. GitHub. Scheitert ein Schritt, bleibt der Container stehen und der nächste Durchlauf versucht es erneut.
+  let title: string | undefined, url: string | undefined;
+  if (!ended && !paused && !lost) {
+    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
+    if (!detail) detail = errTail.slice(-800);
+    detail = redact(detail).replace(/```/g, "'''").trim();
+    const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+    ({ title, url } = issue);
+    await setStage(c.repo, issue, "failed");
+    await syncBoard(cfg, issue.url, "failed");
+    await comment(c.repo, c.issue, `failed:${c.phase}`,
+      `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
+      (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
+      (dockerTail ? "Ausgabe des Containers:\n```\n" + dockerTail.replace(/```/g, "'''").slice(-1500) + "\n```\n\n" : "") +
+      `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`);
+  }
+
+  // 2. Zustand: Ab hier gilt der Container als ausgewertet, ein weiterer Versuch schreibt nichts mehr doppelt.
+  const end = Date.parse(c.finishedAt) > Date.parse(c.startedAt) ? c.finishedAt : new Date().toISOString();
+  const windows = st.runs?.some((r) => !r.end) ? st.runs : [...(st.runs ?? []), { start: c.startedAt, phase: c.phase, mode: c.mode }];
+  setState(cfg, c.repo, c.issue, {
+    ...(ended ? {} : { lostRetries: st.lostRetries }), // ein gültiges Ergebnis setzt den Zähler zurück
+    ...(paused || lost ? { resume: { phase: c.phase, mode: c.mode as Mode, ...(paused ? { free: true } : {}) } } : {}),
+    ...(st.outcome ? { outcome: st.outcome } : {}),
+    runs: closeRuns(windows, end, paused || lost).slice(-50), finished: c.startedAt,
+  });
+
+  // 3. Festhalten (nach GitHub, damit ein zweiter Versuch keine doppelten Zeilen schreibt)
+  const claudeVersion = (readJobFile(join(dir, "claude-version.txt"), 200) ?? "").trim().split("\n")[0].slice(0, 80);
+  const tempKey = `${c.repo}#${c.issue}`;
+  const maxTempC = runTemps.get(tempKey);
+  runTemps.delete(tempKey);
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
     minutes: result.duration_ms ? Math.round(result.duration_ms / 60000) : null,
     turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
+    ...(problem ? { error: errText.slice(-600) } : {}),
   });
-  const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
@@ -462,29 +772,37 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       status: metricStatus, problem, reported: status,
       result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
       turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, errTail,
+      ...(dockerTail ? { dockerTail } : {}), ...(claudeVersion ? { claudeVersion } : {}),
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
-  const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
-  appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
-    t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
-    status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
-  }) + "\n");
+  try {
+    const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
+    appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
+      t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
+      status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
+      turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: rc.model,
+      ...(claudeVersion ? { claudeVersion } : {}), ...(maxTempC !== undefined ? { maxTempC: Math.round(maxTempC) } : {}),
+    }) + "\n");
+  } catch (e) { log("metrics:error", { error: String(e) }); }
 
-  if (ended) {
-    setState(cfg, c.repo, c.issue, {});
+  // 4. Melden
+  if (paused) {
+    // Der Fehler trifft alle Läufe: Issue bleibt in seinem Zustand, neue Starts pausieren, einmal melden
+    if (Date.now() >= pausedUntil) {
+      const until = new Date(pauseStarts(cfg)).toISOString();
+      log("breaker:tripped", { repo: c.repo, issue: c.issue, phase: c.phase, until, error: errText.slice(-300) });
+      await notifyIssue(cfg, c.repo, c.issue,
+        `Sicherungsschalter: Login oder Limit, Pause ${cfg.pauseMinutes ?? 30} Minuten\n${errText.slice(-200)}`, { high: true });
+    }
+  } else if (lost) {
+    log("job:lost", { repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode });
+  } else if (!ended) {
+    await notifyIssue(cfg, c.repo, c.issue, `Fehlgeschlagen: ${problem}`, { high: true, title, url });
   } else {
-    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
-    if (!detail) detail = errTail.slice(-800);
-    detail = redact(detail).replace(/```/g, "'''").trim();
-    const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    await setStage(c.repo, issue, "failed");
-    await syncBoard(cfg, issue.url, "failed");
-    await comment(c.repo, c.issue, `failed:${c.phase}`,
-      `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
-      (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
-      `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`);
+    const stand = status.status === "review" ? (status.unresolved ? "Abnahme nicht bestanden, du entscheidest" : "Bereit zum Review")
+      : ({ question: "Rückfrage", rejected: "Abgelehnt", failed: "Fehlgeschlagen" } as Record<string, string>)[status.status ?? ""];
+    if (stand) await notifyIssue(cfg, c.repo, c.issue, stand, { high: status.status === "failed" });
   }
   await docker(["rm", "-f", c.name]).catch(() => {});
 }
@@ -581,7 +899,7 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     rmSync(src, { recursive: true, force: true });
     mkdirSync(src, { recursive: true });
     chownSync(src, CONTAINER_UID, CONTAINER_UID);
-    const ghToken = (await gh(["auth", "token"])).trim();
+    const ghToken = repoToken(repo) ?? (await gh(["auth", "token"])).trim();
     await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", "GH_TOKEN",
       "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
       `gh auth setup-git >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
@@ -662,19 +980,61 @@ async function maybeImprove(cfg: Config, freeSlots: number) {
 
 // ---------- Hauptschleife ----------
 
-/** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
-async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean> {
+/**
+ * Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch.
+ * `limit` = erlaubte Starts ohne Ergebnis: 1 bei einem verlorenen Lauf, 2 bei einem planmäßigen Start (der erste zählt mit).
+ */
+async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Phase, limit = 1): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
-  if ((s.lostRetries ?? 0) < 1) { setState(cfg, repo, issue.number, { ...s, lostRetries: (s.lostRetries ?? 0) + 1 }); return true; }
+  const n = s.lostRetries ?? 0;
+  if (n < limit) {
+    setState(cfg, repo, issue.number, { ...s, lostRetries: n + 1 });
+    if (n >= limit - 1) {
+      log("job:lost-restart", { repo, issue: issue.number, phase });
+      await notifyIssue(cfg, repo, issue.number, "Lauf verloren, wird einmal automatisch neu gestartet", { title: issue.title, url: issue.url });
+    }
+    return true;
+  }
   await setStage(repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
-  await comment(repo, issue.number, `failed:${lastFactoryMarker(issue)?.phase ?? "build"}`,
+  // Die Phase kommt vom Aufrufer: Ein verlorener Prüf-Lauf darf nach „nochmal" nicht als Bau weiterlaufen
+  await comment(repo, issue.number, `failed:${phase}`,
     `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`);
   setState(cfg, repo, issue.number, {});
+  await notifyIssue(cfg, repo, issue.number, "Fehlgeschlagen: Der Lauf ist wiederholt verloren gegangen", { high: true, title: issue.title, url: issue.url });
   return false;
 }
 
-async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
+/**
+ * Was als Nächstes zu tun ist. lostLimit > 0 = Start ohne neues Ergebnis seit dem letzten, zählt gegen die
+ * Schleifenbremse (siehe lostJob). null = nichts zu tun. Bei „review" prüft der Aufrufer, ob ein PR offen ist.
+ */
+export function nextStep(cfg: Config, issue: Issue, current: string, runs?: RunWindow[]): { phase: Phase; mode: Mode; lostLimit: number } | null {
+  const marker = lastFactoryMarker(issue);
+  // Ohne Freigabe durch die Prüfung startet nie ein Bau und nie eine Abnahme
+  const approved = hasApproval(issue);
+  const safe = (p: string | undefined, fallback: Phase): Phase => {
+    const phase = (["check", "build", "accept"] as Phase[]).find((x) => x === p) ?? fallback;
+    return phase !== "check" && !approved ? "check" : phase;
+  };
+  if (current === "new") return { phase: "check", mode: "new", lostLimit: 0 };
+  if (current === "checking") return { phase: "check", mode: "retry", lostLimit: 1 };          // Prüf-Job verloren
+  if (current === "approved") return { phase: "build", mode: "new", lostLimit: 0 };
+  if (current === "working") {
+    return marker?.status === "rework"
+      ? { phase: "build", mode: "rework", lostLimit: 2 }                                       // Rückgabe aus der Abnahme
+      : { phase: "build", mode: "retry", lostLimit: 1 };                                       // Job verloren
+  }
+  if (current === "accepting") return { phase: "accept", mode: "new", lostLimit: 2 };
+  if (humanCommentsSinceFactory(cfg, issue, runs).length === 0) return null;
+  if (current === "question") return { phase: safe(marker?.phase, "check"), mode: "answer", lostLimit: 0 };
+  if (current === "rejected") return { phase: "check", mode: "answer", lostLimit: 0 };
+  if (current === "failed") return { phase: safe(marker?.phase, "build"), mode: "retry", lostLimit: 0 };
+  if (current === "review") return { phase: "build", mode: "change-request", lostLimit: 0 };
+  return null;
+}
+
+async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number; hold?: string }) {
   const issues: Issue[] = (await listOpenIssues(cfg, repo))
     // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
     .filter((i) => !i.parent);
@@ -686,7 +1046,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
     await docker(["kill", c.name]).catch(() => {});
     await docker(["rm", "-f", c.name]).catch(() => {});
-    slots.free++;
+    const st = getState(cfg, repo, c.issue);
+    if (st.runs?.some((r) => !r.end)) setState(cfg, repo, c.issue, { ...st, runs: closeRuns(st.runs, new Date().toISOString(), true) });
+    if (c.running) slots.free++;
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -699,7 +1061,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
-    if (await findPr(repo, issue.number, "merged")) {
+    const prs: Pr[] = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "all", "--json", "number,url,state,mergedAt,closedAt"]));
+    const outcome = prOutcome(prs);
+    if (!outcome) continue;
+    const st = getState(cfg, repo, issue.number);
+    const key = `${outcome.status}:${outcome.pr.number}`;
+    // Kennzahl zum Ergebnis, je PR genau einmal: gemergt oder ohne Merge geschlossen (verworfen)
+    if (st.outcome !== key) {
+      try { appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify(outcomeMetric(cfg, repo, issue, st.runs, outcome)) + "\n"); }
+      catch (e) { log("metrics:error", { error: String(e) }); }
+      setState(cfg, repo, issue.number, { ...st, outcome: key });
+      log("job:outcome", { repo, issue: issue.number, status: outcome.status, pr: outcome.pr.number });
+    }
+    if (outcome.status === "merged") {
       await setStage(repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
@@ -723,45 +1097,39 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     await syncBoard(cfg, issue.url, current);
     if (current === "done") continue;
 
-    // Was als Nächstes zu tun ist
-    let phase: Phase | null = null;
-    let mode: Mode = "new";
-    let prUrl: string | undefined;
-    let lost = false;
-    const marker = lastFactoryMarker(issue);
-    const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
-    if (current === "new") phase = "check";
-    else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
-    else if (current === "approved") phase = "build";
-    else if (current === "working") {
-      phase = "build";
-      mode = marker?.status === "rework" ? "rework" : "retry";                                  // Rückgabe aus der Abnahme oder Job verloren
-      lost = mode === "retry";
-      if (mode === "rework") prUrl = (await findPr(repo, issue.number, "open"))?.url;
-    }
-    else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
-    else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
-    else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
-    else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
-    else if (answered && current === "review") {
-      prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      if (prUrl) { phase = "build"; mode = "change-request"; }
-    }
-    if (!phase) continue;
-    // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
-    if (slots.free <= 0) continue;
-    if (lost && !(await lostJob(cfg, repo, issue))) continue;
+    // Kein Container mehr da: offene Laufzeitfenster schließen
+    let st = getState(cfg, repo, issue.number);
+    if (st.runs?.some((r) => !r.end)) { st = { ...st, runs: closeRuns(st.runs, new Date().toISOString()) }; setState(cfg, repo, issue.number, st); }
 
+    // Was als Nächstes zu tun ist
+    const step = nextStep(cfg, issue, current, st.runs);
+    if (!step) continue;
+    const phase = step.phase;
+    let mode = step.mode;
+    // Unterbrochener Lauf (Sicherungsschalter, Docker-Neustart): im ursprünglichen Modus fortsetzen
+    const resume = st.resume?.phase === phase ? st.resume : undefined;
+    if (resume) mode = resume.mode;
+    let prUrl: string | undefined;
+    if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+    if (mode === "change-request" && !prUrl) {
+      if (step.mode === "change-request") continue; // Änderungswunsch ohne offenen PR: nichts zu tun
+      mode = step.mode;
+    }
+    // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
+    // Dasselbe gilt, solange der Sicherungsschalter oder der Temperatur-/Lastschutz Starts aufhält.
+    if (slots.free <= 0 || slots.hold) continue;
+    if (step.lostLimit && !resume?.free && !(await lostJob(cfg, repo, issue, phase, step.lostLimit))) continue;
+
+    let started: boolean;
     if (phase === "accept") {
-      if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
       const reworks = reworksSinceApproval(issue);
       const last = reworks >= cfg.maxReworks;
-      await launch(cfg, repo, issue, "accept", mode, prUrl,
+      started = await launch(cfg, repo, issue, "accept", mode, prUrl,
         `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`);
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
+      started = await launch(cfg, repo, issue, phase, mode, prUrl);
     }
-    slots.free--;
+    if (started) slots.free--;
   }
 
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
@@ -769,33 +1137,39 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
 async function tick(cfg: Config) {
   let containers = await listContainers();
+  const tempC = readTempC(cfg.guard?.tempPath);
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
   for (const c of containers) {
     try {
       if (!c.running) { await finish(cfg, c); continue; }
+      trackTemp(c, tempC);
+      const limit = cfgFor(cfg, c.repo).jobTimeoutMinutes;
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
-      if (minutes > cfg.jobTimeoutMinutes) {
+      if (minutes > limit) {
         log("job:timeout", { repo: c.repo, issue: c.issue, minutes: Math.round(minutes) });
         await docker(["kill", c.name]).catch(() => {});
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
-          `Zeitlimit von ${cfg.jobTimeoutMinutes} Minuten überschritten.`);
+          `Zeitlimit von ${limit} Minuten überschritten.`);
       }
     } catch (e) {
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });
     }
   }
-  containers = (await listContainers()).filter((c) => c.running);
+  // Beendete Container, deren Auswertung gerade scheiterte, bleiben in der Liste: Ihr Issue wartet auf den
+  // nächsten Versuch, statt als „verloren" neu zu starten (das würde das Ergebnis wegwerfen).
+  const rest = await listContainers();
+  containers = rest.filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0), hold: startHold(cfg, tempC, loadavg()[0]) };
 
-  // Ein fehlerhaftes Repo darf die anderen nicht blockieren
-  for (const repo of cfg.repos) {
-    try { await tickRepo(cfg, repo, containers, slots); }
+  // Ein fehlerhaftes Repo darf die anderen nicht blockieren. Reihenfolge: nach dem zuletzt bedienten Repo beginnen.
+  for (const repo of repoOrder(cfg.repos)) {
+    try { await tickRepo(cfg, repo, rest, slots); }
     catch (e) { log("repo:error", { repo, error: String(e) }); }
   }
 
-  await maybeImprove(cfg, slots.free).catch((e) => log("improve:error", { error: String(e) }));
+  await maybeImprove(cfg, slots.hold ? 0 : slots.free).catch((e) => log("improve:error", { error: String(e) }));
 }
 
 async function main() {
@@ -828,6 +1202,6 @@ async function main() {
   }
 }
 
-export { finish, tick }; // für Tests
+export { finish, tick, launch, lostJob }; // für Tests
 
 if ((import.meta as any).main) main();

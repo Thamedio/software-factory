@@ -3,11 +3,15 @@
 Die Umsetzung ist fertig. Jetzt die Belege, dann die Meldung.
 
 1. `factory-report verifying "Pflicht-Checks und Pull Request"`
-2. Stelle sicher, dass alles committet und `factory/$ISSUE` gepusht ist. Dann `factory-verify` im Repo-Ordner.
+2. Prüfe `head -n 1 /work/review.md`. Fehlt die Datei oder beginnt sie nicht mit `REVIEW: <Zahl> Befunde, <Zahl> behoben`: das Review **jetzt nachholen** nach `/factory/workflows/pocock/steps/review.md` (Vergleichspunkt `origin/$FACTORY_DEFAULT_BRANCH`, Spec ist #$ISSUE). Nie ohne Review melden, der Runner lehnt `built` sonst ab.
+3. Stelle sicher, dass alles committet und `factory/$ISSUE` gepusht ist. Dann `factory-verify` im Repo-Ordner.
    - Rot: Fehler beheben, committen, pushen, erneut `factory-verify` (höchstens drei Runden). Bleibt es rot: `factory-report failed "<was nicht grün wird und warum>"` und beenden.
-3. Bei sichtbaren Änderungen: App starten (`.factory/setup.json` → `dev`, freier Port, PID merken, danach stoppen) und Screenshots mit `factory-screenshot`.
-4. PR-Text aktualisieren (Skill `pr`: Summary, Evidence, Merge Danger). Ergänze die Checks aus `/work/verify.md`, die Screenshots und eine Zeile „Spec: #$ISSUE“. Behalte `Closes #…` für Spec und Tickets.
-5. PR als bereit markieren: `gh pr ready <url>`.
-6. `factory-report built "<1–2 Sätze, was umgesetzt wurde>" --pr <url>` und beenden.
+   - Grün wird es durch den Fix im Code, nie durch einen abgeschwächten oder übersprungenen Test.
+4. Bei sichtbaren Änderungen: App starten (`.factory/setup.json` → `dev`, freier Port, PID merken, danach stoppen) und Screenshots mit `factory-screenshot`. Ohne `dev` entfällt das.
+5. PR-Text aktualisieren (Skill `pr`: Summary, Evidence, Merge Danger). Ergänze die Checks aus `/work/verify.md`, die Screenshots und eine Zeile „Spec: #$ISSUE“. Behalte `Closes #…` für Spec und Tickets. Dazu zwei Abschnitte:
+   - **Review:** der Inhalt von `/work/review.md`, die erste Zeile unverändert.
+   - **Hier hinschauen:** Nenne ausdrücklich mit Datei, wenn der PR eines davon berührt: Auth/Rechte, Geld, Deploy/CI/Hosting, Datenbank-Schema oder Migrationen, Produktionsdaten, Mailversand, neue Abhängigkeiten. Maßstab ist `git diff --stat origin/$FACTORY_DEFAULT_BRANCH...HEAD`, nicht dein Eindruck. Sonst genau: „nichts davon berührt“.
+6. PR als bereit markieren: `gh pr ready <url>`.
+7. `factory-report built "<1–2 Sätze, was umgesetzt wurde>" --pr <url>` und beenden.
 
-Der Runner übernimmt `built` nur, wenn `factory-verify` auf genau dem gepushten Commit grün war. Nach jedem weiteren Commit also erneut `factory-verify`.
+Der Runner übernimmt `built` nur, wenn `factory-verify` auf genau dem gepushten Commit grün war, `/work/review.md` gültig ist und der PR nichts unter `.factory/` ändert. Nach jedem weiteren Commit also erneut `factory-verify`.

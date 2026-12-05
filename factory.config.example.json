@@ -10,6 +10,18 @@
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
   "allowedUsers": [],
+  "protectedPaths": [".factory/"],
+  "pauseMinutes": 30,
+  "notify": {
+    "url": "",
+    "tokenEnv": "NTFY_TOKEN"
+  },
+  "guard": {
+    "tempPath": "",
+    "maxTempC": 0,
+    "maxLoad": 0
+  },
+  "repoOverrides": {},
   "preview": {
     "host": "AUTO",
     "domain": "",

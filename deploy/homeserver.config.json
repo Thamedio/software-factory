@@ -1,0 +1,17 @@
+{
+  "repos": [],
+  "label": "factory",
+  "maxParallel": 1,
+  "model": "opus",
+  "workflow": "pocock",
+  "pollSeconds": 60,
+  "jobTimeoutMinutes": 120,
+  "containerMemory": "4g",
+  "containerCpus": "3",
+  "network": "sf-net",
+  "allowedUsers": ["Thamedio"],
+  "factoryRepo": "",
+  "improve": {
+    "everyDays": 0
+  }
+}

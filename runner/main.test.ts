@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  agentLimits, buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -227,4 +227,13 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+test("agentLimits setzt CPU-Deckel und Netz nur, wenn konfiguriert, und nimmt immer die Rechte weg", () => {
+  const ohne = agentLimits(cfg());
+  assert.ok(!ohne.includes("--cpus") && !ohne.includes("--network"));
+  assert.deepEqual(ohne.slice(ohne.indexOf("--cap-drop")), ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]);
+  const mit = agentLimits(cfg({ containerCpus: "2", network: "sf-net" }));
+  assert.equal(mit[mit.indexOf("--cpus") + 1], "2");
+  assert.equal(mit[mit.indexOf("--network") + 1], "sf-net");
 });

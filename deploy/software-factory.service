@@ -11,6 +11,7 @@ EnvironmentFile=/etc/software-factory/secrets.env
 Environment=FACTORY_CONFIG=/etc/software-factory/config.json
 Environment=HOME=/root
 Environment=PATH=/root/.bun/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStartPre=/opt/software-factory/deploy/netz.sh
 ExecStart=/root/.bun/bin/bun run /opt/software-factory/runner/main.ts
 Restart=always
 RestartSec=10

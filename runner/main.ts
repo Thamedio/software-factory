@@ -56,7 +56,7 @@ export type Config = {
   repoOverrides?: { [repo: string]: RepoOverride };
 };
 export type AppConfig = { id: string | number; keyPath: string; installationId?: number };
-export type RepoOverride = { app?: AppConfig; model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string; branchPrefix?: string; watchStatus?: string };
+export type RepoOverride = { app?: AppConfig; model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string; branchPrefix?: string; watchStatus?: string; protectedPaths?: string[] };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string; url?: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
@@ -127,7 +127,7 @@ export function cfgFor(cfg: Config, repo: string): Config {
   const o = cfg.repoOverrides?.[repo];
   if (!o) return cfg;
   const out = { ...cfg };
-  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus", "branchPrefix", "watchStatus", "app"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
+  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus", "branchPrefix", "watchStatus", "protectedPaths", "app"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
   return out;
 }
 
@@ -778,7 +778,8 @@ async function checkBuild(cfg: Config, repo: string, issue: number, dir: string,
   try { head = (await gh(["api", `repos/${repo}/git/ref/heads/${branchOf(cfg, repo, issue)}`, "--jq", ".object.sha"])).trim(); } catch {}
   if (!head) return `Der Branch \`${branchOf(cfg, repo, issue)}\` wurde nicht gepusht.`;
   if (verify.sha !== head) return `Die Checks liefen auf \`${String(verify.sha).slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
-  const protectedPaths = cfg.protectedPaths ?? [".factory/"];
+  // Je Repo einstellbar (repoOverrides): Die Liste des Repos ersetzt die allgemeine, sie ergänzt sie nicht
+  const protectedPaths = cfgFor(cfg, repo).protectedPaths ?? [".factory/"];
   // Geprüft wird der PR des Branches, nicht die URL, die der Agent gemeldet hat
   const pr = prUrl ? await findPr(cfg, repo, issue, "open").catch(() => undefined) : undefined;
   if (prUrl && !pr && protectedPaths.length) return `Zum Branch \`${branchOf(cfg, repo, issue)}\` gibt es keinen offenen Pull Request, die geschützten Pfade sind damit ungeprüft.`;

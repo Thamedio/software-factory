@@ -503,6 +503,10 @@ test("Schnittstelle geschützte Pfade: Ein Bau, dessen PR .factory/ ändert, wir
   assert.equal((await build("src/a.ts\n")).status, "accepting");
   assert.equal((await build("src/a.ts\ninfra/deploy.yml\n", { protectedPaths: [".factory/", "infra/"] })).status, "failed");
   assert.equal((await build("src/a.ts\n.factory/setup.json\n", { protectedPaths: [] })).status, "accepting");
+  // Je Repo: Die Liste aus repoOverrides ersetzt die allgemeine, andere Repos behalten die allgemeine
+  assert.equal((await build("src/a.ts\nmigrations/versions/1.py\n", { repoOverrides: { "a/b": { protectedPaths: [".factory/", "migrations/"] } } })).status, "failed");
+  assert.equal((await build("src/a.ts\nmigrations/versions/1.py\n", { repoOverrides: { "x/y": { protectedPaths: ["migrations/"] } } })).status, "accepting");
+  assert.equal((await build("src/a.ts\n.factory/setup.json\n", { repoOverrides: { "x/y": { protectedPaths: [] } } })).status, "failed");
   // Lässt sich der PR nicht lesen oder fehlt er, gilt der Schutz als nicht erfüllt
   assert.equal((await build({ code: 1, err: "HTTP 502" })).status, "failed");
   // Geprüft wird der PR des Branches, nicht die URL, die der Agent in status.json gemeldet hat

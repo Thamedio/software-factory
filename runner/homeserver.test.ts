@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  agentLimits, branchOf, cfgFor, statusAction, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
+  agentLimits, appBlocked, appJwt, appTokenOf, APP_TOKEN_MISSING, branchOf, cfgFor, isFactoryComment, isTrusted, normLogin, refreshAppTokens, repoTokenEnv, resetApps, statusAction, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
   isGlobalFailure, launch, lostJob, nextStep, notify, outcomeMetric, pauseStarts, prOutcome, protectedFile, readTempC,
   redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
 } from "./main.ts";
@@ -55,14 +55,19 @@ if (g.Bun) g.Bun.spawn = spawn; else g.Bun = { spawn };
 type Sent = { url: string; headers: Record<string, string>; body: string };
 const sent: Sent[] = [];
 let fetchFails = false;
+let github: ((url: string, init: any) => any) | undefined;
 g.fetch = async (url: string, init: any) => {
+  if (String(url).startsWith("https://api.github.com")) {
+    const r = github?.(String(url), init);
+    return r === undefined ? new Response("{}", { status: 404 }) : new Response(JSON.stringify(r));
+  }
   if (fetchFails) throw new Error("ntfy nicht erreichbar");
   sent.push({ url, headers: init.headers, body: init.body });
   return new Response("ok");
 };
 
 function reset() {
-  calls.length = 0; sent.length = 0; fetchFails = false; answer = () => undefined;
+  calls.length = 0; sent.length = 0; fetchFails = false; answer = () => undefined; github = undefined; resetApps();
   setFactoryLogin("max"); setContainerUid(process.getuid!()); resetPause();
   delete process.env.GH_TOKEN;
 }
@@ -582,4 +587,94 @@ test("Beobachteter Status: nur failure zählt, eine Nacharbeit je Issue, danach 
   assert.equal(statusAction("failure", "bbb", { head: "aaa", notified: "bbb" }), null);
   assert.equal(statusAction("failure", "ccc", { head: "aaa", notified: "bbb" }), "notify");
   assert.equal(cfgFor(cfg({ repoOverrides: { "a/b": { watchStatus: "mocaq/schnell" } } }), "a/b").watchStatus, "mocaq/schnell");
+});
+
+// ---------- GitHub App ----------
+import { createVerify, generateKeyPairSync } from "node:crypto";
+
+test("GitHub App: JWT ist RS256-signiert, läuft nach 9 Minuten ab und nennt die App", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs1", format: "pem" } });
+  const now = Date.parse("2026-12-05T12:00:00Z");
+  const [h, p, s] = appJwt(4711, privateKey, now).split(".");
+  assert.deepEqual(JSON.parse(Buffer.from(h, "base64url").toString()), { alg: "RS256", typ: "JWT" });
+  assert.deepEqual(JSON.parse(Buffer.from(p, "base64url").toString()), { iat: now / 1000 - 60, exp: now / 1000 + 540, iss: "4711" });
+  assert.ok(createVerify("RSA-SHA256").update(`${h}.${p}`).verify(publicKey, Buffer.from(s, "base64url")));
+});
+
+test("GitHub App: Token je Repo, Erneuerung ab 30 Minuten Rest, Nachreichen an laufende Jobs, nie Rückfall auf das allgemeine Token", async () => {
+  reset();
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs1", format: "pem" } });
+  const dir = tmp(); const keyPath = join(dir, "app.pem"); writeFileSync(keyPath, privateKey);
+  const config = cfg({ repos: ["a/b", "x/y"], dataDir: dir, repoOverrides: { "a/b": { app: { id: 4711, keyPath } } } });
+  const env = repoTokenEnv("a/b"); delete process.env[env];
+  const t0 = Date.parse("2026-12-05T12:00:00Z");
+  let minted = 0; const seen: string[] = [];
+  github = (url, init) => {
+    seen.push(`${init.method} ${url.replace("https://api.github.com", "")}`);
+    if (url.endsWith("/repos/a/b/installation")) return { id: 99 };
+    if (url.endsWith("/app")) return { slug: "mocaq-fabrik" };
+    if (url.includes("/users/")) return { id: 555 };
+    if (url.endsWith("/app/installations/99/access_tokens")) {
+      assert.deepEqual(JSON.parse(init.body), { repositories: ["b"] });
+      minted++; return { token: `ghs_${minted}`, expires_at: new Date(t0 + (minted - 1) * 40 * 60_000 + 60 * 60_000).toISOString() };
+    }
+  };
+
+  // Ohne erreichbare App: Platzhalter statt allgemeinem Token, Repo gesperrt, andere Repos unberührt
+  const offline = github; github = undefined;
+  await refreshAppTokens(config, t0);
+  assert.equal(process.env[env], APP_TOKEN_MISSING);
+  assert.equal(appBlocked(config, "a/b", t0), true);
+  assert.equal(appBlocked(config, "x/y", t0), false);
+  github = offline;
+
+  // Laufender Job mit Token-Datei
+  const job = join(dir, "jobs", "a__b__7"); mkdirSync(job, { recursive: true }); writeFileSync(join(job, "gh-token"), "alt");
+  const fremd = join(dir, "jobs", "x__y__7"); mkdirSync(fremd, { recursive: true }); writeFileSync(join(fremd, "gh-token"), "fremd");
+
+  await refreshAppTokens(config, t0);
+  assert.equal(process.env[env], "ghs_1");
+  assert.equal(appBlocked(config, "a/b", t0), false);
+  assert.deepEqual({ login: appTokenOf("a/b")!.login, userId: appTokenOf("a/b")!.userId }, { login: "mocaq-fabrik[bot]", userId: 555 });
+  assert.equal(readFileSync(join(job, "gh-token"), "utf8"), "ghs_1");
+  assert.equal(readFileSync(join(fremd, "gh-token"), "utf8"), "fremd");
+
+  // 29 Minuten später: noch 31 Minuten Rest, kein neues Token
+  await refreshAppTokens(config, t0 + 29 * 60_000);
+  assert.equal(minted, 1);
+  // 40 Minuten später: erneuern, Datei des laufenden Jobs bekommt das neue Token, Name wird nicht neu geholt
+  seen.length = 0;
+  await refreshAppTokens(config, t0 + 40 * 60_000);
+  assert.equal(process.env[env], "ghs_2");
+  assert.equal(readFileSync(join(job, "gh-token"), "utf8"), "ghs_2");
+  assert.ok(!seen.some((s) => s.endsWith(" /app")));
+
+  // App fällt aus: das alte Token gilt weiter, solange es nicht abgelaufen ist. Danach Platzhalter und Sperre.
+  github = undefined;
+  await refreshAppTokens(config, t0 + 90 * 60_000);
+  assert.equal(process.env[env], "ghs_2");
+  await refreshAppTokens(config, t0 + 101 * 60_000);
+  assert.equal(process.env[env], APP_TOKEN_MISSING);
+  assert.equal(appBlocked(config, "a/b", t0 + 101 * 60_000), true);
+  delete process.env[env];
+});
+
+test("GitHub App: Kommentare des Bots zählen als Kommentare der Factory, nur in seinem Repo", async () => {
+  reset();
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs1", format: "pem" } });
+  const dir = tmp(); const keyPath = join(dir, "app.pem"); writeFileSync(keyPath, privateKey);
+  const config = cfg({ repos: ["A/B"], dataDir: dir, repoOverrides: { "A/B": { app: { id: 1, keyPath, installationId: 5 } } } });
+  github = (url) => url.endsWith("/app") ? { slug: "mocaq-fabrik" } : url.includes("/users/") ? { id: 5 } : url.includes("access_tokens") ? { token: "ghs_x", expires_at: new Date(Date.now() + 3600_000).toISOString() } : undefined;
+  await refreshAppTokens(config);
+  const marke = "<!-- software-factory:approved:check -->";
+  const inApp = (login: string) => ({ ...c(login, marke), url: "https://github.com/a/b/issues/7#issuecomment-1" });
+  const anderswo = (login: string) => ({ ...c(login, marke), url: "https://github.com/x/y/issues/7#issuecomment-1" });
+  assert.equal(normLogin("app/Mocaq-Fabrik"), "mocaq-fabrik");
+  for (const login of ["mocaq-fabrik[bot]", "app/mocaq-fabrik", "mocaq-fabrik"]) assert.equal(isFactoryComment(inApp(login)), true, login);
+  assert.equal(isFactoryComment(inApp("max")), false);          // im App-Repo schreibt die Factory nicht als Mensch
+  assert.equal(isFactoryComment(anderswo("max")), true);        // anderswo bleibt es beim allgemeinen Login
+  assert.equal(isFactoryComment(anderswo("mocaq-fabrik[bot]")), false);
+  assert.equal(isFactoryComment(c("max", marke)), true);        // ohne Adresse: allgemeines Login
+  assert.equal(isTrusted(config, "mocaq-fabrik[bot]"), true);
+  delete process.env[repoTokenEnv("A/B")];
 });

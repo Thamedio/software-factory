@@ -192,7 +192,7 @@ step_text() {
 maskiert() { # Zugangsdaten nie in die Ausgabe
   local z g
   while IFS= read -r z || [ -n "$z" ]; do
-    for g in "${GH_TOKEN:-}" "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${ANTHROPIC_API_KEY:-}"; do
+    for g in "${GH_TOKEN:-}" "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${ANTHROPIC_API_KEY:-}" "$( [ -n "${GH_TOKEN_FILE:-}" ] && cat "$GH_TOKEN_FILE" 2>/dev/null )"; do
       [ -n "$g" ] && z=${z//"$g"/***}
     done
     printf '%s\n' "$z"
@@ -250,9 +250,21 @@ if [ -d "$FACTORY/workflows/$WORKFLOW/skills" ]; then
   cp -r "$FACTORY/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/"
 fi
 
-gh auth setup-git >/dev/null
-GH_LOGIN=$(gh api user --jq .login)
-GH_ID=$(gh api user --jq .id)
+if [ -n "${GH_TOKEN_FILE:-}" ]; then
+  # GitHub App: Das Token gilt 60 Minuten, der Runner erneuert die Datei. gh und git lesen sie bei jedem Aufruf neu.
+  GH_ECHT=$(command -v gh)
+  mkdir -p "$HOME/bin"
+  printf '%s\n' '#!/bin/bash' 't=$(cat "$GH_TOKEN_FILE" 2>/dev/null) && [ -n "$t" ] && export GH_TOKEN="$t"' "exec $GH_ECHT \"\$@\"" > "$HOME/bin/gh"
+  chmod +x "$HOME/bin/gh"
+  export PATH="$HOME/bin:$PATH"
+  git config --global credential.https://github.com.helper ""
+  git config --global --add credential.https://github.com.helper '!f() { test "$1" = get && echo username=x-access-token && echo "password=$(cat "$GH_TOKEN_FILE")"; }; f'
+else
+  gh auth setup-git >/dev/null
+fi
+# Eine App kann /user nicht abfragen: der Runner gibt Login und ID des Bots mit
+GH_LOGIN=${GH_LOGIN:-$(gh api user --jq .login)}
+GH_ID=${GH_ID:-$(gh api user --jq .id)}
 git config --global user.name "$GH_LOGIN (Software Factory)"
 git config --global user.email "${GH_ID}+${GH_LOGIN}@users.noreply.github.com"
 git config --global init.defaultBranch main

@@ -4,11 +4,12 @@
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
 import {
-  appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
+  appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
 import { loadavg } from "node:os";
+import { createSign } from "node:crypto";
 
 export type Config = {
   repos: string[];
@@ -49,12 +50,15 @@ export type Config = {
   branchPrefix?: string;
   /** Name eines Commit-Status, den eine fremde Prüfung nach dem Bau setzt (z. B. "mocaq/schnell"). Wird er am PR-Kopf rot, startet die Factory einmal je Issue von selbst eine Nacharbeit, danach meldet sie sich nur noch. */
   watchStatus?: string;
+  /** GitHub App statt Nutzer-Token: App-ID (oder Client-ID), Pfad zum privaten Schlüssel (PEM), optional die Installations-ID. Der Runner holt daraus Stunden-Tokens und erneuert sie auch für laufende Container. */
+  app?: AppConfig;
   /** Abweichende Werte für einzelne Repos */
   repoOverrides?: { [repo: string]: RepoOverride };
 };
-export type RepoOverride = { model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string; branchPrefix?: string; watchStatus?: string };
+export type AppConfig = { id: string | number; keyPath: string; installationId?: number };
+export type RepoOverride = { app?: AppConfig; model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string; branchPrefix?: string; watchStatus?: string };
 
-type Comment = { author: { login: string } | null; body: string; createdAt: string };
+type Comment = { author: { login: string } | null; body: string; createdAt: string; url?: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; oomKilled?: boolean };
 type Phase = "check" | "build" | "accept";
@@ -123,9 +127,84 @@ export function cfgFor(cfg: Config, repo: string): Config {
   const o = cfg.repoOverrides?.[repo];
   if (!o) return cfg;
   const out = { ...cfg };
-  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus", "branchPrefix", "watchStatus"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
+  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus", "branchPrefix", "watchStatus", "app"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
   return out;
 }
+
+// ---------- GitHub App ----------
+// Ein Repo mit `app` in der Config läuft unter der Identität einer GitHub App. Deren Tokens gelten 60 Minuten.
+// Der Runner legt das jeweils gültige Token in GH_TOKEN_<OWNER>_<REPO> ab (alle gh-Aufrufe nutzen es dann wie ein
+// festes Token je Repo) und schreibt es für laufende Container nach /work/gh-token.
+type AppToken = { token: string; expiresAt: number; login: string; userId: number };
+const appTokens = new Map<string, AppToken>();
+const appLogins = new Map<string, string>();
+/** Platzhalter, damit ein Repo mit App nie auf das allgemeine Token zurückfällt, wenn die App kein Token liefert. */
+export const APP_TOKEN_MISSING = "app-token-fehlt";
+const APP_RENEW_MS = 30 * 60_000;
+export const resetApps = () => { appTokens.clear(); appLogins.clear(); };
+export const appTokenOf = (repo: string) => appTokens.get(repo.toLowerCase());
+
+const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
+/** Kurzlebiges JWT, mit dem sich die App selbst ausweist (RS256, 9 Minuten, Uhr eine Minute zurück gegen Abweichungen). */
+export function appJwt(id: string | number, pem: string, now = Date.now()): string {
+  const s = Math.floor(now / 1000);
+  const body = `${b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }))}.${b64url(JSON.stringify({ iat: s - 60, exp: s + 540, iss: String(id) }))}`;
+  return `${body}.${createSign("RSA-SHA256").update(body).sign(pem).toString("base64url")}`;
+}
+
+async function appApi(path: string, auth: string, method = "GET", body?: unknown): Promise<any> {
+  const r = await fetch(`https://api.github.com${path}`, {
+    method, signal: AbortSignal.timeout(20_000),
+    headers: { Authorization: `Bearer ${auth}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "software-factory" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  if (!r.ok) throw new Error(`GitHub ${method} ${path}: HTTP ${r.status}`);
+  return r.json();
+}
+
+/**
+ * Für jedes Repo mit App ein gültiges Token bereithalten. Erneuert wird, sobald weniger als 30 Minuten bleiben;
+ * laufende Container bekommen das neue Token über ihre Token-Datei. Liefert die App nichts und gibt es kein
+ * früheres Token, steht ein Platzhalter in der Umgebung: Aufrufe scheitern dann, statt unter fremdem Login zu laufen.
+ */
+export async function refreshAppTokens(cfg: Config, now = Date.now()): Promise<void> {
+  for (const repo of cfg.repos) {
+    const app = cfgFor(cfg, repo).app;
+    const key = repo.toLowerCase(), env = repoTokenEnv(repo);
+    if (!app) continue;
+    const have = appTokens.get(key);
+    if (have && have.expiresAt - now > APP_RENEW_MS) { process.env[env] = have.token; continue; }
+    try {
+      const jwt = appJwt(app.id, readFileSync(app.keyPath, "utf8"), now);
+      const installation = app.installationId ?? (await appApi(`/repos/${repo}/installation`, jwt)).id;
+      const res = await appApi(`/app/installations/${installation}/access_tokens`, jwt, "POST", { repositories: [repo.split("/")[1]] });
+      // Name und Nutzer-ID des Bots (für Kommentar-Erkennung und Commit-Adresse) einmal je Runner-Start
+      let login = have?.login, userId = have?.userId;
+      if (!login || !userId) {
+        login = `${(await appApi("/app", jwt)).slug}[bot]`;
+        userId = (await appApi(`/users/${encodeURIComponent(login)}`, res.token).catch(() => ({ id: 0 }))).id ?? 0;
+      }
+      const entry: AppToken = { token: res.token, expiresAt: Date.parse(res.expires_at), login: login!, userId: userId! };
+      if (!entry.token || !Number.isFinite(entry.expiresAt)) throw new Error("Antwort ohne Token");
+      appTokens.set(key, entry); appLogins.set(key, entry.login);
+      process.env[env] = entry.token;
+      // Laufende Jobs dieses Repos: neues Token nachreichen
+      const jobs = join(cfg.dataDir, "jobs"), prefix = `${repo.replace("/", "__")}__`;
+      for (const d of existsSync(jobs) ? readdirSync(jobs) : []) {
+        if (!d.startsWith(prefix) || !existsSync(join(jobs, d, "gh-token"))) continue;
+        try { writeJobFile(join(jobs, d, "gh-token"), entry.token, CONTAINER_UID, CONTAINER_UID, 0o600); } catch (e) { log("app:file-error", { repo, error: String(e) }); }
+      }
+      log("app:token", { repo, login: entry.login, expiresAt: res.expires_at });
+    } catch (e) {
+      const valid = have && have.expiresAt > now;
+      process.env[env] = valid ? have!.token : APP_TOKEN_MISSING;
+      log("app:error", { repo, error: redact(String(e)), fallback: valid ? "altes Token" : "keins" });
+    }
+  }
+}
+/** Repo mit App, für das gerade kein gültiges Token da ist: nichts anfassen. */
+export const appBlocked = (cfg: Config, repo: string, now = Date.now()) =>
+  !!cfgFor(cfg, repo).app && !((appTokens.get(repo.toLowerCase())?.expiresAt ?? 0) > now);
 
 /** Name der Umgebungsvariable mit dem Token für genau ein Repo, z. B. GH_TOKEN_THAMEDIO_MOCAQ. */
 export const repoTokenEnv = (repo: string) => `GH_TOKEN_${repo.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
@@ -190,9 +269,9 @@ export function readJobFile(path: string, maxBytes = 1_000_000): string | null {
 }
 
 /** Legt eine Datei neu an (ein vorhandener Link wird entfernt, nicht verfolgt) und übergibt sie dem Container-Nutzer. */
-export function writeJobFile(path: string, content: string, uid = CONTAINER_UID, gid = uid) {
+export function writeJobFile(path: string, content: string, uid = CONTAINER_UID, gid = uid, mode = 0o644) {
   rmSync(path, { force: true });
-  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
   try { writeSync(fd, content); fchownSync(fd, uid, gid); } finally { closeSync(fd); }
 }
 
@@ -270,12 +349,20 @@ async function comment(repo: string, n: number, stage: string, text: string) {
   await gh(["issue", "comment", String(n), "-R", repo, "--body-file", "-"], `${MARK}${stage} -->\n${text}`);
 }
 
+/** Bot-Logins kommen je nach Schnittstelle als "name[bot]", "app/name" oder "name": für den Vergleich vereinheitlichen. */
+export const normLogin = (login: string) => login.toLowerCase().replace(/^app\//, "").replace(/\[bot\]$/, "");
 const loginOf = (c: Comment) => c.author?.login ?? "";
+/** Login, unter dem die Factory in dem Repo dieses Kommentars schreibt: die App des Repos, sonst das allgemeine Login. */
+export function factoryLoginOf(c: Comment): string {
+  const repo = c.url?.match(/github\.com\/([^/]+\/[^/]+)\//)?.[1].toLowerCase();
+  return (repo && appLogins.get(repo)) || FACTORY_LOGIN;
+}
+const fromFactory = (c: Comment) => { const own = factoryLoginOf(c); return !!own && normLogin(loginOf(c)) === normLogin(own); };
 /** Kommentar der Factory selbst: Marker zählen nur, wenn sie vom Login der Factory stammen. */
-export const isFactoryComment = (c: Comment) => !!FACTORY_LOGIN && loginOf(c) === FACTORY_LOGIN && c.body.includes(MARK);
+export const isFactoryComment = (c: Comment) => fromFactory(c) && c.body.includes(MARK);
 /** Darf diese Person der Factory antworten oder Änderungen wünschen? */
 export const isTrusted = (cfg: Config, login: string) =>
-  !!login && (login === FACTORY_LOGIN || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
+  !!login && (login === FACTORY_LOGIN || [...appLogins.values()].some((a) => normLogin(a) === normLogin(login)) || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
 
 /** Letzter Kommentar der Factory: Status und Phase aus dem Marker. */
 export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase } | null {
@@ -302,7 +389,7 @@ export function reworksSinceApproval(issue: Issue): number {
  * schreibt, während ein Container läuft, stammt vom Agenten und ist keine Antwort des Menschen.
  */
 export const isAgentComment = (c: Comment, runs?: RunWindow[]) =>
-  !!FACTORY_LOGIN && loginOf(c) === FACTORY_LOGIN && !c.body.includes(MARK) && inRunWindow(runs, c.createdAt);
+  fromFactory(c) && !c.body.includes(MARK) && inRunWindow(runs, c.createdAt);
 
 /** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. `runs` = Laufzeitfenster der Container. */
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue, runs?: RunWindow[]): Comment[] {
@@ -633,6 +720,12 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   try {
     const ghToken = repoToken(repo) ?? (await gh(["auth", "token"])).trim();
     const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
+    // Repo mit App: Token-Datei, die der Runner erneuert, und die Identität des Bots für Commits
+    const app = rc.app ? appTokenOf(repo) : undefined;
+    if (rc.app && !app) throw new Error("Für dieses Repo ist eine GitHub App eingestellt, aber es gibt kein gültiges Token.");
+    rmSync(join(dir, "gh-token"), { force: true });
+    if (app) writeJobFile(join(dir, "gh-token"), app.token, CONTAINER_UID, CONTAINER_UID, 0o600);
+    const appEnv = app ? ["-e", "GH_TOKEN_FILE=/work/gh-token", "-e", `GH_LOGIN=${app.login}`, "-e", `GH_ID=${app.userId}`] : [];
     await docker(["rm", "-f", name]).catch(() => {});
     await docker([
       "run", "-d", "--name", name,
@@ -642,6 +735,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
       "-e", `MODEL=${rc.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
       "-e", `JOB_TIMEOUT_MINUTES=${rc.jobTimeoutMinutes}`,
       "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
+      ...appEnv,
       "-v", `${dir}:/work`, ...scenarioMount,
       await imageFor(cfg, repo),
     ], { GH_TOKEN: ghToken });
@@ -1185,6 +1279,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 }
 
 async function tick(cfg: Config) {
+  await refreshAppTokens(cfg);
   let containers = await listContainers();
   const tempC = readTempC(cfg.guard?.tempPath);
 
@@ -1214,6 +1309,7 @@ async function tick(cfg: Config) {
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren. Reihenfolge: nach dem zuletzt bedienten Repo beginnen.
   for (const repo of repoOrder(cfg.repos)) {
+    if (appBlocked(cfg, repo)) { log("app:blocked", { repo }); continue; }
     try { await tickRepo(cfg, repo, rest, slots); }
     catch (e) { log("repo:error", { repo, error: String(e) }); }
   }

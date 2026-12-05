@@ -182,7 +182,8 @@ summenzeile() {
 # Anweisungen eines Schritts mit den Werten dieses Laufs
 step_text() {
   local b; b=$(printf '%s' "$DEFAULT_BRANCH" | sed -e 's/[\\/&|]/\\&/g')
-  sed -e 's|\$FACTORY_DEFAULT_BRANCH|'"$b"'|g' -e 's|\$ISSUE|'"$ISSUE"'|g' "$FACTORY/workflows/$WORKFLOW/steps/$1.md"
+  local f; f=$(printf '%s' "$BRANCH" | sed -e 's/[\\/&|]/\\&/g')
+  sed -e 's|\$FACTORY_DEFAULT_BRANCH|'"$b"'|g' -e 's|\$FACTORY_BRANCH|'"$f"'|g' -e 's|\$ISSUE|'"$ISSUE"'|g' "$FACTORY/workflows/$WORKFLOW/steps/$1.md"
 }
 
 # ---------- Frühe Abbrüche sichtbar machen ----------

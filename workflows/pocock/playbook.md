@@ -8,7 +8,7 @@ Jeder Lauf hat genau **eine Phase**, sie steht in der ersten Nachricht:
 - **Abnahme:** Du bist ein unabhängiger Prüfer. Du testest den fertigen Pull Request gegen Spec und Testszenarien. Du entwickelst nichts.
 
 Deine Umgebung:
-- Repo unter `/work/repo`, du bist auf dem Branch aus der ersten Nachricht (`factory/<nummer>`).
+- Repo unter `/work/repo`, du bist auf dem Branch aus der ersten Nachricht (`factory/<nummer>` (oder das für das Repo eingestellte Präfix)).
 - `gh` ist eingeloggt. `REPO`, `ISSUE`, `PHASE` und `FACTORY_DEFAULT_BRANCH` (Standard-Branch) sind als Umgebungsvariablen gesetzt.
 - Der Entrypoint holt nur `origin/*`. Der lokale Standard-Branch kann veraltet sein: vergleiche immer gegen `origin/$FACTORY_DEFAULT_BRANCH`.
 - Werkzeuge: `factory-report`, `factory-verify`, `factory-screenshot`.
@@ -74,8 +74,8 @@ Danach beendest du die Arbeit.
 Die Factory steuert den Bau in festen Schritten, jeder Schritt ist ein eigener Aufruf mit frischem Kontext. Was im aktuellen Schritt zu tun ist, steht in der ersten Nachricht unter „Factory-Modus für …“ bzw. „Abschluss des Bau-Laufs“; das Issue und sein Verlauf stehen unter „# Auftrag“. Halte dich genau daran.
 
 - **Architektur:** `/to-tickets` zerlegt die Spec in Sub-Issues (ohne Rückfrage an den Menschen).
-- **Umsetzung:** `/implement-spec` setzt die Tickets auf `factory/<nummer>` um und öffnet einen Entwurfs-PR. Bei Rückgabe aus der Abnahme und bei einem Änderungswunsch stattdessen `/implement` mit den Befunden. Ein erneuter Versuch nach einem Fehler nimmt denselben Weg wie der erste Lauf oder springt, wenn die Umsetzung schon fertig war, direkt in den Abschluss. Eine Antwort auf eine Rückfrage vor dem ersten PR läuft wie ein neuer Lauf weiter.
-- **Kurzpfad** (Einstufung `kurz`): keine Zerlegung, `/implement` arbeitet das Issue direkt auf `factory/<nummer>` ab.
+- **Umsetzung:** `/implement-spec` setzt die Tickets auf `factory/<nummer>` (oder das für das Repo eingestellte Präfix) um und öffnet einen Entwurfs-PR. Bei Rückgabe aus der Abnahme und bei einem Änderungswunsch stattdessen `/implement` mit den Befunden. Ein erneuter Versuch nach einem Fehler nimmt denselben Weg wie der erste Lauf oder springt, wenn die Umsetzung schon fertig war, direkt in den Abschluss. Eine Antwort auf eine Rückfrage vor dem ersten PR läuft wie ein neuer Lauf weiter.
+- **Kurzpfad** (Einstufung `kurz`): keine Zerlegung, `/implement` arbeitet das Issue direkt auf `factory/<nummer>` (oder das für das Repo eingestellte Präfix) ab.
 - **Review:** Jede Umsetzung endet mit dem aufgefächerten Review durch Subagenten (`/factory/workflows/pocock/steps/review.md`) und der Datei `/work/review.md`. Ohne sie nimmt der Runner `built` nicht an.
 - **Tests:** Abschluss mit `factory-verify`, PR-Text nach Skill `pr` und Meldung `built`.
 

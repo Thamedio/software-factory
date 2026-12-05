@@ -45,10 +45,12 @@ export type Config = {
   pauseMinutes?: number;
   /** Schutz des Servers: kein neuer Start über dieser Temperatur bzw. Last (1-Minuten-Mittel). Fehlende Temperatur-Datei oder Schwelle 0 = Schutz aus */
   guard?: { tempPath?: string; maxTempC?: number; maxLoad?: number };
+  /** Anfang des Branch-Namens, die Issue-Nummer wird angehängt. Standard: "factory/". Für Repos, deren Prüfung nur bestimmte Branches aufgreift (z. B. "um/fabrik-") */
+  branchPrefix?: string;
   /** Abweichende Werte für einzelne Repos */
   repoOverrides?: { [repo: string]: RepoOverride };
 };
-export type RepoOverride = { model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string };
+export type RepoOverride = { model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string; branchPrefix?: string };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
@@ -96,12 +98,19 @@ export function loadConfig(path = CONFIG_PATH): Config {
   };
 }
 
+/** Branch der Factory für ein Issue. Ein Präfix mit Zeichen, die Git oder die Shell stören, ist ein Konfigurationsfehler. */
+export function branchOf(cfg: Config, repo: string, n: number): string {
+  const prefix = cfgFor(cfg, repo).branchPrefix ?? "factory/";
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(prefix) || prefix.includes("..") || prefix.includes("//")) throw new Error(`branchPrefix für ${repo} ist ungültig: ${JSON.stringify(prefix)}`);
+  return `${prefix}${n}`;
+}
+
 /** Config für ein Repo: allgemeine Werte, überschrieben durch repoOverrides. */
 export function cfgFor(cfg: Config, repo: string): Config {
   const o = cfg.repoOverrides?.[repo];
   if (!o) return cfg;
   const out = { ...cfg };
-  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
+  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus", "branchPrefix"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
   return out;
 }
 
@@ -301,8 +310,8 @@ async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
   }
 }
 
-async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
-  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state"]));
+async function findPr(cfg: Config, repo: string, n: number, state: "open" | "merged" | "all") {
+  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", branchOf(cfg, repo, n), "--state", state, "--json", "number,url,state"]));
   return prs[0] as { number: number; url: string; state: string } | undefined;
 }
 
@@ -546,7 +555,7 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
       : `Phase **Abnahme**: Du bist der unabhängige Prüfer für den PR ${prUrl ?? ""}. Ende mit accepted, rework oder (nur in der letzten Runde) unresolved.`;
   return [
     `# Auftrag`,
-    `- Repo: ${repo}`, `- Issue: #${issue.number} (${issue.url})`, `- Branch: factory/${issue.number}`,
+    `- Repo: ${repo}`, `- Issue: #${issue.number} (${issue.url})`, `- Branch: ${branchOf(cfg, repo, issue.number)}`,
     `- Workflow: ${cfg.workflow} (Beschreibung: /factory/workflows/${cfg.workflow}/workflow.md)`,
     `- Phase: ${phase === "check" ? "Prüfung" : phase === "build" ? "Bau" : "Abnahme"}`,
     `- Modus: ${modeText[mode]}`,
@@ -614,7 +623,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
       "run", "-d", "--name", name,
       "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
       ...agentLimits(rc),
-      "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
+      "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=${branchOf(cfg, repo, issue.number)}`,
       "-e", `MODEL=${rc.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
       "-e", `JOB_TIMEOUT_MINUTES=${rc.jobTimeoutMinutes}`,
       "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
@@ -657,13 +666,13 @@ async function checkBuild(cfg: Config, repo: string, issue: number, dir: string,
     return "Der Bau hat kein Review hinterlegt (`/work/review.md` fehlt oder beginnt nicht mit `REVIEW: <Zahl> Befunde, <Zahl> behoben`).";
   }
   let head = "";
-  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch {}
-  if (!head) return `Der Branch \`factory/${issue}\` wurde nicht gepusht.`;
+  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/${branchOf(cfg, repo, issue)}`, "--jq", ".object.sha"])).trim(); } catch {}
+  if (!head) return `Der Branch \`${branchOf(cfg, repo, issue)}\` wurde nicht gepusht.`;
   if (verify.sha !== head) return `Die Checks liefen auf \`${String(verify.sha).slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
   const protectedPaths = cfg.protectedPaths ?? [".factory/"];
   // Geprüft wird der PR des Branches, nicht die URL, die der Agent gemeldet hat
-  const pr = prUrl ? await findPr(repo, issue, "open").catch(() => undefined) : undefined;
-  if (prUrl && !pr && protectedPaths.length) return `Zum Branch \`factory/${issue}\` gibt es keinen offenen Pull Request, die geschützten Pfade sind damit ungeprüft.`;
+  const pr = prUrl ? await findPr(cfg, repo, issue, "open").catch(() => undefined) : undefined;
+  if (prUrl && !pr && protectedPaths.length) return `Zum Branch \`${branchOf(cfg, repo, issue)}\` gibt es keinen offenen Pull Request, die geschützten Pfade sind damit ungeprüft.`;
   if (prUrl && pr) {
     try {
       const files = (await gh(["api", `repos/${repo}/pulls/${pr.number}/files`, "--paginate", "--jq", ".[] | .filename, (.previous_filename // empty)"])).split("\n");
@@ -867,7 +876,7 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   let previews = (await listPreviews()).filter((p) => p.repo === repo);
   const wanted = new Map<number, { url: string; number: number; sha: string }>();
   for (const issue of issues.filter((i) => stageOf(i) === "review")) {
-    const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "open", "--json", "number,url,headRefOid"]))[0];
+    const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", branchOf(cfg, repo, issue.number), "--state", "open", "--json", "number,url,headRefOid"]))[0];
     if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
   }
 
@@ -900,7 +909,7 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     mkdirSync(src, { recursive: true });
     chownSync(src, CONTAINER_UID, CONTAINER_UID);
     const ghToken = repoToken(repo) ?? (await gh(["auth", "token"])).trim();
-    await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", "GH_TOKEN",
+    await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=${branchOf(cfg, repo, issueNr)}`, "-e", "GH_TOKEN",
       "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
       `gh auth setup-git >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
 
@@ -1061,7 +1070,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
-    const prs: Pr[] = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "all", "--json", "number,url,state,mergedAt,closedAt"]));
+    const prs: Pr[] = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", branchOf(cfg, repo, issue.number), "--state", "all", "--json", "number,url,state,mergedAt,closedAt"]));
     const outcome = prOutcome(prs);
     if (!outcome) continue;
     const st = getState(cfg, repo, issue.number);
@@ -1110,7 +1119,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     const resume = st.resume?.phase === phase ? st.resume : undefined;
     if (resume) mode = resume.mode;
     let prUrl: string | undefined;
-    if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+    if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(cfg, repo, issue.number, "open"))?.url;
     if (mode === "change-request" && !prUrl) {
       if (step.mode === "change-request") continue; // Änderungswunsch ohne offenen PR: nichts zu tun
       mode = step.mode;

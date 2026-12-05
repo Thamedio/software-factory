@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  agentLimits, cfgFor, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
+  agentLimits, branchOf, cfgFor, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
   isGlobalFailure, launch, lostJob, nextStep, notify, outcomeMetric, pauseStarts, prOutcome, protectedFile, readTempC,
   redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
 } from "./main.ts";
@@ -558,4 +558,15 @@ test("agentLimits setzt CPU-Deckel und Netz nur, wenn konfiguriert, und nimmt im
   const mit = agentLimits(cfg({ containerCpus: "2", network: "sf-net" }));
   assert.equal(mit[mit.indexOf("--cpus") + 1], "2");
   assert.equal(mit[mit.indexOf("--network") + 1], "sf-net");
+});
+
+test("Branch-Präfix je Repo: Standard factory/, eigenes Präfix für Repos mit Branch-Regeln", () => {
+  reset();
+  const config = cfg({ repoOverrides: { "a/b": { branchPrefix: "um/fabrik-" } } });
+  assert.equal(branchOf(config, "x/y", 7), "factory/7");
+  assert.equal(branchOf(config, "a/b", 7), "um/fabrik-7");
+  assert.equal(branchOf(cfg({ branchPrefix: "bot/" }), "x/y", 7), "bot/7");
+  for (const schlecht of ["", "-x/", "a b/", "a/../b/", "a//b", "x;rm -rf/", "$(id)/"]) {
+    assert.throws(() => branchOf(cfg({ branchPrefix: schlecht }), "x/y", 7), /branchPrefix/, schlecht);
+  }
 });

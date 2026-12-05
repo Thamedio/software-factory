@@ -47,10 +47,12 @@ export type Config = {
   guard?: { tempPath?: string; maxTempC?: number; maxLoad?: number };
   /** Anfang des Branch-Namens, die Issue-Nummer wird angehängt. Standard: "factory/". Für Repos, deren Prüfung nur bestimmte Branches aufgreift (z. B. "um/fabrik-") */
   branchPrefix?: string;
+  /** Name eines Commit-Status, den eine fremde Prüfung nach dem Bau setzt (z. B. "mocaq/schnell"). Wird er am PR-Kopf rot, startet die Factory einmal je Issue von selbst eine Nacharbeit, danach meldet sie sich nur noch. */
+  watchStatus?: string;
   /** Abweichende Werte für einzelne Repos */
   repoOverrides?: { [repo: string]: RepoOverride };
 };
-export type RepoOverride = { model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string; branchPrefix?: string };
+export type RepoOverride = { model?: string; jobTimeoutMinutes?: number; containerMemory?: string; containerCpus?: string; branchPrefix?: string; watchStatus?: string };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
@@ -105,12 +107,23 @@ export function branchOf(cfg: Config, repo: string, n: number): string {
   return `${prefix}${n}`;
 }
 
+/**
+ * Reaktion auf den beobachteten Status am PR-Kopf. Nur "failure" ist ein Urteil über den Code;
+ * "error" (die Prüfung selbst hatte ein Problem), "pending" und "success" lösen nichts aus.
+ * Die erste rote Meldung je Issue startet eine Nacharbeit, jede weitere auf einem neuen Kopf nur noch eine Meldung.
+ */
+export function statusAction(state: string | undefined, head: string, done?: { head: string; notified?: string }): "rework" | "notify" | null {
+  if (state !== "failure" || !head) return null;
+  if (!done) return "rework";
+  return done.head !== head && done.notified !== head ? "notify" : null;
+}
+
 /** Config für ein Repo: allgemeine Werte, überschrieben durch repoOverrides. */
 export function cfgFor(cfg: Config, repo: string): Config {
   const o = cfg.repoOverrides?.[repo];
   if (!o) return cfg;
   const out = { ...cfg };
-  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus", "branchPrefix"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
+  for (const k of ["model", "jobTimeoutMinutes", "containerMemory", "containerCpus", "branchPrefix", "watchStatus"] as const) if (o[k] !== undefined) (out as any)[k] = o[k];
   return out;
 }
 
@@ -212,6 +225,8 @@ type IssueState = {
   finished?: string;
   /** Schon erfasstes Ergebnis ohne Merge, z. B. "closed:12" */
   outcome?: string;
+  /** Nacharbeit wegen eines roten watchStatus: head = Kopf, der rot war. notified = Kopf, zu dem schon gemeldet wurde */
+  statusRework?: { head: string; notified?: string };
 };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
@@ -1112,7 +1127,32 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
     // Was als Nächstes zu tun ist
     const step = nextStep(cfg, issue, current, st.runs);
-    if (!step) continue;
+    if (!step) {
+      // Im Review: Eine fremde Prüfung (watchStatus) hat den PR-Kopf rot gemeldet → einmal von selbst nacharbeiten
+      const watch = cfgFor(cfg, repo).watchStatus;
+      if (current !== "review" || !watch) continue;
+      try {
+        const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", branchOf(cfg, repo, issue.number), "--state", "open", "--json", "number,url,headRefOid"]))[0] as { number: number; url: string; headRefOid: string } | undefined;
+        if (!pr) continue;
+        // Die Liste kommt neueste zuerst: der erste Eintrag des Kontexts ist der gültige
+        const list: { context: string; state: string; description?: string; target_url?: string }[] = JSON.parse(await gh(["api", `repos/${repo}/commits/${pr.headRefOid}/statuses?per_page=100`]));
+        const s = list.find((x) => x.context === watch);
+        const action = statusAction(s?.state, pr.headRefOid, st.statusRework);
+        if (action === "notify") {
+          setState(cfg, repo, issue.number, { ...st, statusRework: { ...st.statusRework!, notified: pr.headRefOid } });
+          await notifyIssue(cfg, repo, issue.number, `\`${watch}\` ist nach der Nacharbeit wieder rot: ${s?.description ?? "ohne Beschreibung"}. Jetzt entscheidest du.`, { high: true, url: pr.url });
+          log("status:red-again", { repo, issue: issue.number, head: pr.headRefOid });
+        } else if (action === "rework" && slots.free > 0 && !slots.hold) {
+          const extra = `Die verbindliche Prüfung \`${watch}\` ist auf dem Kopf ${pr.headRefOid.slice(0, 10)} rot: ${s?.description ?? "ohne Beschreibung"}${s?.target_url ? ` (${s.target_url})` : ""}. Es gibt keinen Änderungswunsch eines Menschen. Finde die Ursache (\`gh pr checks ${pr.number}\`), behebe sie im Code und schwäche keinen Test ab. Lässt sich die Ursache im Container nicht nachstellen, melde das mit \`question\`.`;
+          if (await launch(cfg, repo, issue, "build", "change-request", pr.url, extra)) {
+            setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), statusRework: { head: pr.headRefOid } });
+            slots.free--;
+            log("status:rework", { repo, issue: issue.number, head: pr.headRefOid, status: watch });
+          }
+        }
+      } catch (e) { log("status:error", { repo, issue: issue.number, error: String(e) }); }
+      continue;
+    }
     const phase = step.phase;
     let mode = step.mode;
     // Unterbrochener Lauf (Sicherungsschalter, Docker-Neustart): im ursprünglichen Modus fortsetzen

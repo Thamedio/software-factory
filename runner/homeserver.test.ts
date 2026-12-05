@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  agentLimits, branchOf, cfgFor, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
+  agentLimits, branchOf, cfgFor, statusAction, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
   isGlobalFailure, launch, lostJob, nextStep, notify, outcomeMetric, pauseStarts, prOutcome, protectedFile, readTempC,
   redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
 } from "./main.ts";
@@ -569,4 +569,17 @@ test("Branch-Präfix je Repo: Standard factory/, eigenes Präfix für Repos mit 
   for (const schlecht of ["", "-x/", "a b/", "a/../b/", "a//b", "x;rm -rf/", "$(id)/"]) {
     assert.throws(() => branchOf(cfg({ branchPrefix: schlecht }), "x/y", 7), /branchPrefix/, schlecht);
   }
+});
+
+test("Beobachteter Status: nur failure zählt, eine Nacharbeit je Issue, danach nur noch eine Meldung je Kopf", () => {
+  assert.equal(statusAction("failure", "aaa"), "rework");
+  for (const s of ["error", "pending", "success", undefined]) assert.equal(statusAction(s, "aaa"), null);
+  assert.equal(statusAction("failure", ""), null);
+  // derselbe Kopf wie bei der Nacharbeit: der Bau läuft oder hat nichts gepusht, nichts tun
+  assert.equal(statusAction("failure", "aaa", { head: "aaa" }), null);
+  // neuer Kopf, wieder rot: melden, aber nur einmal
+  assert.equal(statusAction("failure", "bbb", { head: "aaa" }), "notify");
+  assert.equal(statusAction("failure", "bbb", { head: "aaa", notified: "bbb" }), null);
+  assert.equal(statusAction("failure", "ccc", { head: "aaa", notified: "bbb" }), "notify");
+  assert.equal(cfgFor(cfg({ repoOverrides: { "a/b": { watchStatus: "mocaq/schnell" } } }), "a/b").watchStatus, "mocaq/schnell");
 });

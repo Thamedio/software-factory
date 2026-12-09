@@ -251,9 +251,15 @@ async function run(cmd: string[], opts: { input?: string; env?: Record<string, s
   if (code !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")}: ${err.trim() || out.trim()}`);
   return opts.both ? out + err : out;
 }
+/**
+ * Board-Aufrufe: gh project … und die GraphQL-Änderung an den Spalten. Sie laufen mit GH_TOKEN_BOARD, wenn es gesetzt ist:
+ * Fine-grained Tokens und App-Tokens erreichen das Projekt eines persönlichen Kontos nicht. Ohne die Variable gilt das normale Login.
+ */
+export const isBoardCall = (args: string[]) =>
+  args[0] === "project" || (args[0] === "api" && args[1] === "graphql" && args.some((a) => a.includes("ProjectV2")));
 // Aufrufe zu einem Repo mit eigenem Token (GH_TOKEN_<OWNER>_<REPO>) laufen mit diesem Token
 const gh = (args: string[], input?: string) => {
-  const token = repoToken(ghRepoOf(args));
+  const token = isBoardCall(args) ? process.env.GH_TOKEN_BOARD : repoToken(ghRepoOf(args));
   return run(["gh", ...args], { input, env: token ? { GH_TOKEN: token } : undefined });
 };
 const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number, both?: boolean) => run(["docker", ...args], { env, timeoutMs, both });

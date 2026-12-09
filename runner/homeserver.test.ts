@@ -10,7 +10,7 @@ import { join } from "node:path";
 import {
   agentLimits, appBlocked, appJwt, appTokenOf, APP_TOKEN_MISSING, branchOf, cfgFor, isFactoryComment, isTrusted, normLogin, refreshAppTokens, repoTokenEnv, resetApps, statusAction, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
   isGlobalFailure, launch, lostJob, nextStep, notify, outcomeMetric, pauseStarts, prOutcome, protectedFile, readTempC,
-  conflictAction, redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
+  conflictAction, isBoardCall, redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -537,6 +537,10 @@ test("Schnittstelle Token je Repo: Container und eigene gh-Aufrufe nutzen GH_TOK
   assert.equal(ghRepoOf(["api", "repos/a/b/contents/.factory/Dockerfile"]), "a/b");
   assert.equal(ghRepoOf(["pr", "diff", "https://github.com/a/b/pull/1", "--name-only"]), "a/b");
   assert.equal(ghRepoOf(["api", "user", "--jq", ".login"]), undefined);
+  assert.equal(isBoardCall(["project", "item-add", "3", "--owner", "a", "--url", "https://github.com/a/b/issues/7"]), true);
+  assert.equal(isBoardCall(["api", "graphql", "-f", "query=mutation { updateProjectV2Field(input: {}) { clientMutationId } }"]), true);
+  assert.equal(isBoardCall(["api", "graphql", "-f", "query={ viewer { login } }"]), false);
+  assert.equal(isBoardCall(["issue", "view", "7", "-R", "a/b"]), false);
   // Board: Die Issue-URL darf das App-Token des Repos nicht auswählen
   assert.equal(ghRepoOf(["project", "item-add", "3", "--owner", "a", "--url", "https://github.com/a/b/issues/7", "--format", "json"]), undefined);
   assert.ok(!redact("GH_TOKEN_A_B=geheim123").includes("geheim123"));

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import {
   agentLimits, appBlocked, appJwt, appTokenOf, APP_TOKEN_MISSING, branchOf, cfgFor, isFactoryComment, isTrusted, normLogin, refreshAppTokens, repoTokenEnv, resetApps, statusAction, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
   isGlobalFailure, launch, lostJob, nextStep, notify, outcomeMetric, pauseStarts, prOutcome, protectedFile, readTempC,
-  redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
+  conflictAction, redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -592,6 +592,13 @@ test("Beobachteter Status: nur failure zählt, eine Nacharbeit je Issue, danach 
   assert.equal(statusAction("failure", "bbb", { head: "aaa" }), "notify");
   assert.equal(statusAction("failure", "bbb", { head: "aaa", notified: "bbb" }), null);
   assert.equal(statusAction("failure", "ccc", { head: "aaa", notified: "bbb" }), "notify");
+  // Merge-Konflikt: je Stand des Standard-Branches eine Nacharbeit, danach nur noch eine Meldung
+  assert.equal(conflictAction("CONFLICTING", "m1"), "rework");
+  for (const m of ["MERGEABLE", "UNKNOWN", undefined]) assert.equal(conflictAction(m, "m1"), null);
+  assert.equal(conflictAction("CONFLICTING", ""), null);
+  assert.equal(conflictAction("CONFLICTING", "m1", { base: "m1" }), "notify");
+  assert.equal(conflictAction("CONFLICTING", "m1", { base: "m1", notified: "m1" }), null);
+  assert.equal(conflictAction("CONFLICTING", "m2", { base: "m1", notified: "m1" }), "rework");
   assert.equal(cfgFor(cfg({ repoOverrides: { "a/b": { watchStatus: "mocaq/schnell" } } }), "a/b").watchStatus, "mocaq/schnell");
 });
 

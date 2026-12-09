@@ -122,6 +122,17 @@ export function statusAction(state: string | undefined, head: string, done?: { h
   return done.head !== head && done.notified !== head ? "notify" : null;
 }
 
+/**
+ * Reaktion auf einen PR, den GitHub als Konflikt meldet. Je Stand des Standard-Branches (base) gibt es
+ * genau eine Nacharbeit: Die Fabrik mergt ihn ein. Steht der Konflikt danach gegen denselben Stand noch,
+ * folgt eine Meldung an den Menschen statt einer Schleife. Zieht der Standard-Branch weiter, darf sie erneut ran.
+ */
+export function conflictAction(mergeable: string | undefined, base: string, done?: { base: string; notified?: string }): "rework" | "notify" | null {
+  if (mergeable !== "CONFLICTING" || !base) return null;
+  if (done?.base !== base) return "rework";
+  return done.notified !== base ? "notify" : null;
+}
+
 /** Config für ein Repo: allgemeine Werte, überschrieben durch repoOverrides. */
 export function cfgFor(cfg: Config, repo: string): Config {
   const o = cfg.repoOverrides?.[repo];
@@ -309,6 +320,8 @@ type IssueState = {
   outcome?: string;
   /** Nacharbeit wegen eines roten watchStatus: head = Kopf, der rot war. notified = Kopf, zu dem schon gemeldet wurde */
   statusRework?: { head: string; notified?: string };
+  /** Nacharbeit wegen eines Merge-Konflikts: base = Stand des Standard-Branches, gegen den eingemergt wurde */
+  conflictRework?: { base: string; notified?: string };
 };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
@@ -1228,10 +1241,34 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (!step) {
       // Im Review: Eine fremde Prüfung (watchStatus) hat den PR-Kopf rot gemeldet → einmal von selbst nacharbeiten
       const watch = cfgFor(cfg, repo).watchStatus;
-      if (current !== "review" || !watch) continue;
+      if (current !== "review") continue;
       try {
-        const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", branchOf(cfg, repo, issue.number), "--state", "open", "--json", "number,url,headRefOid"]))[0] as { number: number; url: string; headRefOid: string } | undefined;
+        const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", branchOf(cfg, repo, issue.number), "--state", "open", "--json", "number,url,headRefOid,baseRefName,mergeable"]))[0] as { number: number; url: string; headRefOid: string; baseRefName?: string; mergeable?: string } | undefined;
         if (!pr) continue;
+        // Meldet GitHub einen Konflikt, mergt die Fabrik den Standard-Branch von selbst ein: Auf ihren Branches
+        // darf je nach Repo niemand sonst schreiben, und GitHub wertet lokale Merge-Regeln (.gitattributes) nicht aus.
+        // Der Stand des Standard-Branches kommt frisch von GitHub: baseRefOid am PR zieht nicht mit, wenn er weiterzieht
+        const base = pr.mergeable === "CONFLICTING" && pr.baseRefName
+          ? (await gh(["api", `repos/${repo}/commits/${pr.baseRefName}`, "--jq", ".sha"])).trim() : "";
+        const conflict = conflictAction(pr.mergeable, base, st.conflictRework);
+        if (conflict === "notify") {
+          setState(cfg, repo, issue.number, { ...st, conflictRework: { ...st.conflictRework!, notified: base } });
+          await notifyIssue(cfg, repo, issue.number, `Der PR steht nach dem Einmergen weiter im Konflikt mit dem Standard-Branch. Jetzt entscheidest du.`, { high: true, url: pr.url });
+          log("conflict:still", { repo, issue: issue.number, base });
+          continue;
+        }
+        if (conflict === "rework") {
+          if (slots.free > 0 && !slots.hold) {
+            const extra = `GitHub meldet den PR als Konflikt mit dem Standard-Branch. Es gibt keinen Änderungswunsch eines Menschen. Merge \`origin/$FACTORY_DEFAULT_BRANCH\` in den Branch (kein Rebase, kein Force-Push). Löst Git den Merge lokal von selbst auf (Merge-Regeln aus \`.gitattributes\`), genügt der Merge-Commit. Echte Konflikte löst du inhaltlich auf: Beide Seiten bleiben erhalten, nichts vom Standard-Branch geht verloren. Ändere sonst nichts am Fachcode und an den Tests. Schreibt das Repo vor, dass bestimmte Sammeldateien in deinem PR nicht geändert werden, nimm deine Einträge dort heraus. Danach die Checks wie üblich.`;
+            if (await launch(cfg, repo, issue, "build", "change-request", pr.url, extra)) {
+              setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), conflictRework: { base } });
+              slots.free--;
+              log("conflict:rework", { repo, issue: issue.number, head: pr.headRefOid, base });
+            }
+          }
+          continue;
+        }
+        if (!watch) continue;
         // Die Liste kommt neueste zuerst: der erste Eintrag des Kontexts ist der gültige
         const list: { context: string; state: string; description?: string; target_url?: string }[] = JSON.parse(await gh(["api", `repos/${repo}/commits/${pr.headRefOid}/statuses?per_page=100`]));
         const s = list.find((x) => x.context === watch);

@@ -212,6 +212,9 @@ export const repoTokenEnv = (repo: string) => `GH_TOKEN_${repo.toUpperCase().rep
 export const repoToken = (repo?: string) => (repo && process.env[repoTokenEnv(repo)]) || undefined;
 /** Zu welchem Repo gehört ein gh-Aufruf? (-R besitzer/repo, repos/besitzer/repo/… oder eine GitHub-URL) */
 export function ghRepoOf(args: string[]): string | undefined {
+  // Board-Aufrufe (gh project …) gehören zu keinem Repo, auch wenn sie die URL eines Issues tragen:
+  // Das Token einer GitHub App reicht nicht an das Projekt eines persönlichen Kontos, hier gilt das normale Login.
+  if (args[0] === "project") return undefined;
   const r = args.indexOf("-R");
   if (r >= 0 && args[r + 1]) return args[r + 1];
   for (const a of args) {

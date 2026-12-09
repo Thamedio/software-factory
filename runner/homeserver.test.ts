@@ -537,6 +537,8 @@ test("Schnittstelle Token je Repo: Container und eigene gh-Aufrufe nutzen GH_TOK
   assert.equal(ghRepoOf(["api", "repos/a/b/contents/.factory/Dockerfile"]), "a/b");
   assert.equal(ghRepoOf(["pr", "diff", "https://github.com/a/b/pull/1", "--name-only"]), "a/b");
   assert.equal(ghRepoOf(["api", "user", "--jq", ".login"]), undefined);
+  // Board: Die Issue-URL darf das App-Token des Repos nicht auswählen
+  assert.equal(ghRepoOf(["project", "item-add", "3", "--owner", "a", "--url", "https://github.com/a/b/issues/7", "--format", "json"]), undefined);
   assert.ok(!redact("GH_TOKEN_A_B=geheim123").includes("geheim123"));
 
   // Ohne eigenes Token wie bisher: Anmeldung der GitHub CLI

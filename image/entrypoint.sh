@@ -109,8 +109,13 @@ wiedereinstieg_pruefen() {
 # timeout läuft als eigene Prozessgruppe und beendet Claude samt Kindprozessen: erst TERM, nach der Schonfrist KILL.
 # Nicht jedes timeout schickt das KILL an die ganze Gruppe (GNU ja, uutils nur an Claude selbst): deshalb räumt
 # der Entrypoint die Gruppe danach selbst ab. Die Gruppen-ID ist die PID von timeout.
+#
+# CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0: Beendet der Agent seinen Zug, während Subagenten im Hintergrund laufen,
+# wartet `claude -p` sonst nur 10 Minuten und bricht sie dann ab. Der Schritt endet dann „erfolgreich“ ohne Umsetzung
+# (Pannen 2026-12-09, MoCAQ #669 und #672). Mit 0 wartet der Aufruf, die Grenze setzt allein das Zeitbudget des Schritts.
 run_claude() {
   local pid rc
+  CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-0}" \
   timeout -s TERM -k "$KILL_NACH_S" "$1"     claude -p "$2"     --append-system-prompt-file "$PLAYBOOK"     --add-dir "$FACTORY/workflows"     --model "$MODEL"     --dangerously-skip-permissions     --output-format stream-json --verbose     >> "$WORK/claude.jsonl" 2>> "$WORK/claude.err" < /dev/null &
   pid=$!
   wait "$pid"; rc=$?

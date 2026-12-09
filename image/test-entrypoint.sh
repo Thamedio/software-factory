@@ -115,6 +115,7 @@ case "$P" in
   *) if grep -q "SCHRITT finish" <<<"$P"; then S=abschluss; else S=einzeln; fi ;;
 esac
 echo "$S" >> "$SF_T/aufrufe.log"
+echo "$S ${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS-fehlt}" >> "$SF_T/bgwait.log"
 A=$(grep "^$S=" "$SF_T/verhalten" 2>/dev/null | tail -n 1 | cut -d= -f2); A=${A:-ok}
 case "$A" in
   haengt|stur)
@@ -196,6 +197,8 @@ gleich "Aufrufe" "$AUFRUFE" "to-tickets,implement-spec,abschluss"; gleich "Exit"
 gleich "Summenzeile" "$(letzte | jq -c '[.subtype, .num_turns, .total_cost_usd, .is_error, .result]')" '["factory-total",9,1.5,false,"fertig: abschluss"]'
 gleich "Version" "$(cat "$W/claude-version.txt")" "9.9.9 (Claude Code Attrappe)"
 enthaelt "Version im Log" "$W/aus.log" "Claude Code: 9.9.9"
+# Panne 2026-12-09 (MoCAQ #669, #672): claude -p brach Hintergrund-Subagenten nach 10 Minuten ab
+enthaelt "Hintergrund-Wartezeit unbegrenzt" "$T/bgwait.log" "implement-spec 0"
 # Nach built bleibt die Marke liegen: Lehnt der Runner den Bau ab, landet "nochmal" wieder direkt im Abschluss
 [ -e "$W/umsetzung-fertig.json" ] && gut "Marke bleibt nach built liegen" || schlecht "Marke fehlt nach built"
 rm -f "$W/umsetzung-fertig.json"

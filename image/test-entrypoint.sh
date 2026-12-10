@@ -116,6 +116,8 @@ case "$P" in
 esac
 echo "$S" >> "$SF_T/aufrufe.log"
 echo "$S ${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS-fehlt}" >> "$SF_T/bgwait.log"
+# Grundlast: Flags ohne den Auftrag ($2) und die Schalter aus der Umgebung
+echo "$S ${*:3} | bundled=${CLAUDE_CODE_DISABLE_BUNDLED_SKILLS-fehlt} memory=${CLAUDE_CODE_DISABLE_AUTO_MEMORY-fehlt}" >> "$SF_T/flags.log"
 A=$(grep "^$S=" "$SF_T/verhalten" 2>/dev/null | tail -n 1 | cut -d= -f2); A=${A:-ok}
 case "$A" in
   haengt|stur)
@@ -202,6 +204,24 @@ enthaelt "Hintergrund-Wartezeit unbegrenzt" "$T/bgwait.log" "implement-spec 0"
 # Nach built bleibt die Marke liegen: Lehnt der Runner den Bau ab, landet "nochmal" wieder direkt im Abschluss
 [ -e "$W/umsetzung-fertig.json" ] && gut "Marke bleibt nach built liegen" || schlecht "Marke fehlt nach built"
 rm -f "$W/umsetzung-fertig.json"
+# Grundlast: kein MCP aus dem Ziel-Repo, ungenutzte Werkzeuge und eingebaute Skills aus, kein Auto-Gedächtnis
+gleich "Aufrufe mit --strict-mcp-config" "$(grep -c -- '--strict-mcp-config --disallowedTools CronCreate,' "$T/flags.log")" 3
+enthaelt "Workflow-Werkzeug aus" "$T/flags.log" ",Workflow --output-format stream-json"
+gleich "Schalter in jedem Aufruf" "$(grep -c 'bundled=1 memory=1' "$T/flags.log")" 3
+# Mitschnitt je Aufruf, claude.jsonl bleibt die Summe für den Runner
+gleich "Mitschnitte" "$(cd "$W/mitschnitte" && ls | sed 's/-[0-9]\{8\}-[0-9]\{6\}-/-ZEIT-/' | sort | paste -sd, -)" \
+  "claude-build-ZEIT-abschluss.jsonl,claude-build-ZEIT-implement-spec.jsonl,claude-build-ZEIT-to-tickets.jsonl"
+gleich "Mitschnitt enthält nur seinen Aufruf" "$(jq -r 'select(.type=="result") | .result' "$W"/mitschnitte/*-to-tickets.jsonl)" "fertig: to-tickets"
+gleich "claude.jsonl enthält alle Aufrufe und die Summe" "$(jq -r 'select(.type=="result") | .result' "$W/claude.jsonl" | paste -sd, -)" \
+  "fertig: to-tickets,fertig: implement-spec,fertig: abschluss,fertig: abschluss"
+enthaelt "Mitschnitt im Log" "$W/aus.log" "Mitschnitt: mitschnitte/claude-build-"
+# Die nächste Phase leert claude.jsonl (Runner), die Mitschnitte des Baus bleiben
+: > "$T/flags.log"
+lauf "Abnahme im selben Ordner, Grundlast abgeschaltet" PHASE=accept FACTORY_SCHLANK=0
+gleich "Mitschnitte nach der Abnahme" "$(ls "$W/mitschnitte" | wc -l | tr -d ' ')" 4
+enthaelt_nicht "FACTORY_SCHLANK=0: kein strict-mcp-config" "$T/flags.log" "--strict-mcp-config"
+enthaelt "FACTORY_SCHLANK=0: Schalter fehlen" "$T/flags.log" "bundled=fehlt memory=fehlt"
+: > "$T/flags.log"
 
 neu kurz; echo '{"risk":"niedrig","path":"kurz"}' > "$W/triage.json"
 lauf "Kurzpfad (new, Triage kurz, keine Tickets)"

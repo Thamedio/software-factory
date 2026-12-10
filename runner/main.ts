@@ -757,6 +757,8 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
       "-e", `MODEL=${rc.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
       "-e", `JOB_TIMEOUT_MINUTES=${rc.jobTimeoutMinutes}`,
       "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
+      // Vergleichsläufe: FACTORY_SCHLANK=0 in der Umgebung des Runners lädt wieder MCP, alle Werkzeuge und Skills (Docker reicht es nur weiter, wenn gesetzt)
+      "-e", "FACTORY_SCHLANK",
       ...appEnv,
       "-v", `${dir}:/work`, ...scenarioMount,
       await imageFor(cfg, repo),

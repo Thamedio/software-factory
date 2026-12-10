@@ -38,11 +38,15 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH=/home/pwuser/.local/bin:$PATH
 # Matt Pococks Skills (github.com/mattpocock/skills, MIT-Lizenz), fester Stand für reproduzierbare Läufe.
 # Aktualisieren: Commit-Hash ändern und das Image neu bauen (factory-rollout).
+# Nur die Skills, die die Schritte in workflows/pocock aufrufen, samt denen, die diese selbst laden
+# (implement → tdd, code-review; tdd → codebase-design). Jeder weitere Skill steht mit Beschreibung in der Liste,
+# die jeder Claude-Aufruf und jeder Subagent neu liest. Fehlt ein Name im Skill-Repo, bricht der Bau ab.
 ARG MATT_SKILLS_REF=d65391149dbb5fe76478e76fa8d5122b2aa5a70e
+ARG MATT_SKILLS="code-review codebase-design diagnosing-bugs domain-modeling implement implement-spec pr tdd to-tickets triage"
 RUN git clone -q https://github.com/mattpocock/skills /tmp/mps \
  && git -C /tmp/mps checkout -q "$MATT_SKILLS_REF" \
  && mkdir -p /home/pwuser/.claude/skills \
- && for d in /tmp/mps/skills/engineering/*/ /tmp/mps/skills/productivity/*/ /tmp/mps/skills/misc/*/; do cp -r "$d" /home/pwuser/.claude/skills/; done \
+ && for s in $MATT_SKILLS; do d=$(ls -d /tmp/mps/skills/*/"$s"/ 2>/dev/null | head -n 1); test -n "$d" || { echo "Skill fehlt: $s" >&2; exit 1; }; cp -r "$d" /home/pwuser/.claude/skills/; done \
  && cp /tmp/mps/LICENSE /home/pwuser/.claude/skills/LICENSE-mattpocock-skills \
  && rm -rf /tmp/mps
 

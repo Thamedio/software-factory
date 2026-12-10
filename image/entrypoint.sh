@@ -105,7 +105,43 @@ wiedereinstieg_pruefen() {
 }
 
 # ---------- Claude-Aufrufe ----------
-# run_claude <sekunden> <prompt>: ein Claude-Code-Aufruf. Alle Aufrufe eines Laufs landen hintereinander in claude.jsonl.
+# Feste Kontextlast je Aufruf senken (FACTORY_SCHLANK=0 schaltet das für Vergleichsläufe ab). Jeder Modellaufruf liest
+# Systemprompt, Werkzeuge und Listen neu; bei hunderten Aufrufen je Lauf zählt jedes Tausend Token. Geprüft an der
+# Init-Nachricht von Claude Code 2.1.299 (lokal) gegen einen Mitschnitt aus dem Image (2.1.341):
+#   --strict-mcp-config            keine MCP-Server aus der .mcp.json des Ziel-Repos (MoCAQ: chrome-devtools, 37 Werkzeuge,
+#                                  in keinem Lauf benutzt). Ohne --mcp-config bleibt die Liste leer.
+#   --disallowedTools …            Werkzeuge, die headless nie gebraucht werden, fallen aus der Werkzeugliste (auch bei Subagenten)
+#   CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1   die eingebauten Skills (verify, simplify, loop, claude-api, dataviz …), die kein
+#                                  Schritt nutzt; die Skills unter ~/.claude/skills und im Repo bleiben
+#   CLAUDE_CODE_DISABLE_AUTO_MEMORY=1      kein Abschnitt zum Auto-Gedächtnis im Systemprompt; der Container vergisst ohnehin alles
+UNGENUTZTE_WERKZEUGE="CronCreate,CronDelete,CronList,DesignSync,NotebookEdit,PushNotification,RemoteTrigger,ScheduleWakeup,Workflow"
+claude_schlank_flags() {
+  [ "${FACTORY_SCHLANK:-1}" = 0 ] && return 0
+  printf '%s\n' --strict-mcp-config --disallowedTools "$UNGENUTZTE_WERKZEUGE"
+}
+claude_schlank_env() {
+  [ "${FACTORY_SCHLANK:-1}" = 0 ] && return 0
+  printf '%s\n' CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
+}
+
+# Mitschnitt je Aufruf: mitschnitte/claude-<phase>-<zeit>-<schritt>.jsonl. Der Runner leert vor jeder Phase nur
+# claude.jsonl, der Ordner bleibt: so lassen sich auch Bauläufe noch auswerten, nachdem die Abnahme gelaufen ist
+# (scripts/kontextlast.ts). Es bleiben die neuesten MITSCHNITTE_BEHALTEN Dateien je Issue.
+MITSCHNITTE_BEHALTEN=40
+mitschnitt_datei() { # mitschnitt_datei <schritt>
+  local schritt; schritt=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//')
+  mkdir -p "$WORK/mitschnitte"
+  echo "$WORK/mitschnitte/claude-${PHASE:-build}-$(date -u +%Y%m%d-%H%M%S)-${schritt:-aufruf}.jsonl"
+}
+mitschnitte_aufraeumen() {
+  local alt
+  alt=$(ls -1t "$WORK/mitschnitte"/claude-*.jsonl 2>/dev/null | tail -n +$((MITSCHNITTE_BEHALTEN + 1))) || return 0
+  [ -n "$alt" ] && printf '%s\n' "$alt" | while IFS= read -r f; do rm -f "$f"; done
+  return 0
+}
+
+# run_claude <sekunden> <prompt> [schritt]: ein Claude-Code-Aufruf. Er schreibt in seinen eigenen Mitschnitt, danach
+# wird der an claude.jsonl angehängt: dort stehen alle Aufrufe eines Laufs hintereinander (Runner und Summenzeile lesen das).
 # timeout läuft als eigene Prozessgruppe und beendet Claude samt Kindprozessen: erst TERM, nach der Schonfrist KILL.
 # Nicht jedes timeout schickt das KILL an die ganze Gruppe (GNU ja, uutils nur an Claude selbst): deshalb räumt
 # der Entrypoint die Gruppe danach selbst ab. Die Gruppen-ID ist die PID von timeout.
@@ -114,12 +150,20 @@ wiedereinstieg_pruefen() {
 # wartet `claude -p` sonst nur 10 Minuten und bricht sie dann ab. Der Schritt endet dann „erfolgreich“ ohne Umsetzung
 # (Pannen 2026-12-09, MoCAQ #669 und #672). Mit 0 wartet der Aufruf, die Grenze setzt allein das Zeitbudget des Schritts.
 run_claude() {
-  local pid rc
-  CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-0}" \
-  timeout -s TERM -k "$KILL_NACH_S" "$1"     claude -p "$2"     --append-system-prompt-file "$PLAYBOOK"     --add-dir "$FACTORY/workflows"     --model "$MODEL"     --dangerously-skip-permissions     --output-format stream-json --verbose     >> "$WORK/claude.jsonl" 2>> "$WORK/claude.err" < /dev/null &
+  local pid rc datei flags=() umgebung=()
+  datei=$(mitschnitt_datei "${3:-aufruf}")
+  mapfile -t flags < <(claude_schlank_flags)
+  mapfile -t umgebung < <(claude_schlank_env)
+  log "Mitschnitt: ${datei#"$WORK"/}"
+  env "${umgebung[@]}" CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-0}" \
+  timeout -s TERM -k "$KILL_NACH_S" "$1"     claude -p "$2"     --append-system-prompt-file "$PLAYBOOK"     --add-dir "$FACTORY/workflows"     --model "$MODEL"     --dangerously-skip-permissions     "${flags[@]}"     --output-format stream-json --verbose     > "$datei" 2>> "$WORK/claude.err" < /dev/null &
   pid=$!
   wait "$pid"; rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then kill -KILL -- "-$pid" 2>/dev/null; fi
+  # An claude.jsonl anhängen; eine abgeschnittene letzte Zeile (Abbruch) darf nicht mit dem nächsten Aufruf verkleben
+  cat "$datei" >> "$WORK/claude.jsonl" 2>/dev/null
+  [ -s "$WORK/claude.jsonl" ] && [ -n "$(tail -c 1 "$WORK/claude.jsonl")" ] && echo >> "$WORK/claude.jsonl"
+  mitschnitte_aufraeumen
   return "$rc"
 }
 
@@ -156,7 +200,7 @@ run_step() {
   fi
   log "$name: Zeitbudget $(dauer_text "$budget")"
   t0=$(date +%s)
-  run_claude "$budget" "$3"; rc=$?
+  run_claude "$budget" "$3" "$name"; rc=$?
   dauer=$(( $(date +%s) - t0 ))
   # 124 = von timeout beendet. 137 nach Ablauf des Budgets = die Schonfrist hat nicht gereicht (KILL).
   if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ "$dauer" -ge "$budget" ]; }; then

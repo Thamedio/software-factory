@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, ownTasks, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -227,4 +227,26 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Welche Issues eigene Aufträge sind ----------
+
+test("Spec unter einem Epic ist ein eigener Auftrag (MoCAQ#752, 2026-12-20)", () => {
+  // Die Spec hing unter dem Epic #28 ohne factory-Label und blieb wortlos liegen
+  const spec = { ...issue([]), number: 752, parent: { number: 28 } };
+  const { tasks, skipped } = ownTasks([spec]);
+  assert.deepEqual(tasks.map((i) => i.number), [752]);
+  assert.deepEqual(skipped, []);
+});
+
+test("Ticket unter einer Fabrik-Spec ist kein eigener Auftrag", () => {
+  const spec = { ...issue([]), number: 10 };
+  const ticket = { ...issue([]), number: 11, parent: { number: 10 } };
+  const { tasks, skipped } = ownTasks([spec, ticket]);
+  assert.deepEqual(tasks.map((i) => i.number), [10]);
+  assert.deepEqual(skipped, [{ issue: 11, parent: 10 }]);
+});
+
+test("Issue ohne Parent bleibt ein Auftrag", () => {
+  assert.deepEqual(ownTasks([{ ...issue([]), number: 5, parent: null }]).tasks.map((i) => i.number), [5]);
 });

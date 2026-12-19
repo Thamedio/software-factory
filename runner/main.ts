@@ -95,6 +95,14 @@ function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
 }
 
+// Für Zustände, die jeder Takt erneut sieht: je Schlüssel nur einmal pro Dienstlauf ins Journal
+const loggedOnce = new Set<string>();
+function logOnce(key: string, event: string, data: Record<string, unknown> = {}) {
+  if (loggedOnce.has(key)) return;
+  loggedOnce.add(key);
+  log(event, data);
+}
+
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   return {
@@ -1149,6 +1157,23 @@ async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Phase, li
 }
 
 /**
+ * Welche der gelisteten Issues eigene Aufträge sind. Ein Sub-Issue ist nur dann Teil einer Spec (z. B. ein
+ * Ticket aus /to-tickets), wenn sein Parent selbst ein Fabrik-Auftrag ist. Hängt es unter etwas anderem
+ * (Epic, Map), ist es ein eigener Auftrag. Bis 2026-12-20 fiel jedes Sub-Issue heraus, darum blieb
+ * MoCAQ#752 (eine Spec unter dem Epic #28) ohne jede Meldung liegen.
+ */
+export function ownTasks(issues: Issue[]): { tasks: Issue[]; skipped: { issue: number; parent: number }[] } {
+  const listed = new Set(issues.map((i) => i.number));
+  const tasks: Issue[] = [];
+  const skipped: { issue: number; parent: number }[] = [];
+  for (const i of issues) {
+    if (i.parent && listed.has(i.parent.number)) skipped.push({ issue: i.number, parent: i.parent.number });
+    else tasks.push(i);
+  }
+  return { tasks, skipped };
+}
+
+/**
  * Was als Nächstes zu tun ist. lostLimit > 0 = Start ohne neues Ergebnis seit dem letzten, zählt gegen die
  * Schleifenbremse (siehe lostJob). null = nichts zu tun. Bei „review" prüft der Aufrufer, ob ein PR offen ist.
  */
@@ -1178,9 +1203,8 @@ export function nextStep(cfg: Config, issue: Issue, current: string, runs?: RunW
 }
 
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number; hold?: string }) {
-  const issues: Issue[] = (await listOpenIssues(cfg, repo))
-    // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
-    .filter((i) => !i.parent);
+  const { tasks: issues, skipped } = ownTasks(await listOpenIssues(cfg, repo));
+  for (const s of skipped) logOnce(`skip:${repo}#${s.issue}`, "issue:skipped", { repo, ...s, reason: "Sub-Issue einer Fabrik-Spec" });
   issues.sort((a, b) => a.number - b.number); // älteste zuerst
   const openNumbers = new Set(issues.map((i) => i.number));
 

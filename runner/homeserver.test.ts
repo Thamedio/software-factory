@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   agentLimits, appBlocked, appJwt, appTokenOf, APP_TOKEN_MISSING, branchOf, cfgFor, isFactoryComment, isTrusted, normLogin, refreshAppTokens, repoTokenEnv, resetApps, statusAction, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
@@ -459,7 +459,10 @@ test("12: Werte je Repo und faire Reihenfolge", async () => {
   assert.ok(run.includes("MODEL=sonnet"));
   assert.ok(run.includes("JOB_TIMEOUT_MINUTES=30")); // Schnittstelle zum Entrypoint
   assert.equal(run[run.indexOf("--memory") + 1], "6g");
-  assert.equal(run[run.indexOf("--cpus") + 1], "1");
+  // Ganzzahliger Deckel wird zum Kernblock am oberen Ende (MoCAQ#752): ein Kern, der letzte des Rechners
+  const kern = availableParallelism() - 1;
+  assert.equal(run[run.indexOf("--cpuset-cpus") + 1], `${kern}-${kern}`);
+  assert.ok(!run.includes("--cpus"));
   // Nach einem Start ist dieses Repo beim nächsten Durchlauf zuletzt dran
   assert.deepEqual(repoOrder(["a/b", "x/y", "z/z"]), ["x/y", "z/z", "a/b"]);
 });

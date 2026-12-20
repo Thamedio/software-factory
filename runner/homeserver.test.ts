@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   agentLimits, appBlocked, appJwt, appTokenOf, APP_TOKEN_MISSING, branchOf, cfgFor, isFactoryComment, isTrusted, normLogin, refreshAppTokens, repoTokenEnv, resetApps, statusAction, closeRuns, finish, ghRepoOf, guardReason, hasApproval, humanCommentsSinceFactory, inRunWindow,
-  isGlobalFailure, launch, lostJob, nextStep, notify, outcomeMetric, pauseStarts, prOutcome, protectedFile, readTempC,
+  isGlobalFailure, launch, lostJob, nextStep, notify, outcomeMetric, pauseStarts, pickCpuset, prOutcome, protectedFile, readTempC,
   conflictAction, isBoardCall, redact, repoOrder, repoTokenEnv, resetPause, setContainerUid, setFactoryLogin, startHold, trackTemp, type Config,
 } from "./main.ts";
 
@@ -573,6 +573,19 @@ test("agentLimits setzt CPU-Deckel und Netz nur, wenn konfiguriert, und nimmt im
   const mit = agentLimits(cfg({ containerCpus: "2", network: "sf-net" }));
   assert.equal(mit[mit.indexOf("--cpus") + 1], "2");
   assert.equal(mit[mit.indexOf("--network") + 1], "sf-net");
+  const block = agentLimits(cfg({ containerCpus: "2" }), "6-7");
+  assert.equal(block[block.indexOf("--cpuset-cpus") + 1], "6-7");
+  assert.ok(!block.includes("--cpus"), "Kernblock ersetzt den Zeitdeckel");
+});
+
+test("pickCpuset vergibt Kernblöcke von oben und lässt belegte aus (MoCAQ#752, 20.12.2026)", () => {
+  assert.equal(pickCpuset(2, 8, []), "6-7");
+  assert.equal(pickCpuset(2, 8, ["6-7"]), "4-5");
+  assert.equal(pickCpuset(3, 8, [undefined, "5"]), "2-4");
+  assert.equal(pickCpuset(2, 8, ["0-7"]), undefined, "kein Block frei → Zeitdeckel");
+  assert.equal(pickCpuset(1.5, 8, []), undefined, "Bruchteil → Zeitdeckel");
+  assert.equal(pickCpuset(8, 8, []), undefined, "nie den ganzen Server");
+  assert.equal(pickCpuset(2, 8, ["6,7"]), "4-5", "Listenform wird gelesen");
 });
 
 test("Branch-Präfix je Repo: Standard factory/, eigenes Präfix für Repos mit Branch-Regeln", () => {

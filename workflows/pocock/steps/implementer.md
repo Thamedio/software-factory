@@ -19,7 +19,9 @@ Umgebung: Repo unter `/work/repo`. Integrations-Branch ist `$BRANCH` (Umgebungsv
 
 Jeder Werkzeugaufruf liest deinen ganzen bisherigen Verlauf neu. Halte ihn klein:
 
-- **Tests gezielt und nur mit Fehlern:** nur die betroffenen Testdateien, z. B. `pytest -q --tb=short -x <pfade> 2>&1 | tail -n 40`, bei JS/TS der Runner mit Dateipfad und `2>&1 | tail -n 40`. Nie vollständige Logs, nie `-v`/`--verbose`. Kein `pytest -n` über der Kernzahl (`nproc`); der Container hat wenige Kerne.
+- **Tests gezielt und nur mit Fehlern:** nur die betroffenen Testdateien, z. B. `pytest -q --tb=short -x <pfade> 2>&1 | tail -n 40`, bei JS/TS der Runner mit Dateipfad und `2>&1 | tail -n 40`. Nie vollständige Logs, nie `-v`/`--verbose`. Kein `pytest -n` und kein `--maxWorkers` über der Kernzahl (`nproc`); der Container hat wenige Kerne.
+- **Nie die volle Testsuite.** Kein `vitest run` ohne Pfad, kein `pytest` über das ganze Repo, kein `check.py`. Die volle Suite fährt der Prüfdienst des Repos nach dem Push. Im Container wird sie bei wenigen Kernen nicht fertig (MoCAQ#752: zwei Läufe, 50 Minuten Warten, Zeitlimit).
+- **Jeder Testbefehl mit Zeitgrenze, im Vordergrund:** `timeout 600 <befehl>`. Endet er mit 124, ist das ein Befund („Test hängt“), kein Grund zum Warten. Keine Hintergrundläufe mit `until … sleep`-Schleifen.
 - **Lesen gezielt:** Dateien nach Zeilenbereich oder per `grep -n`, nicht ganze große Dateien; keine Datei zweimal lesen. Keinen Gesamt-Diff des Branches ansehen, nur deine eigenen Änderungen.
 - Gibt der Auftrag Notizen unter `/work/notes/` an, lies sie statt selbst zu erkunden.
 
@@ -35,6 +37,7 @@ Der Auftrag nennt einen von zwei Arbeitsorten:
 - **Ticket:** Lies das Ticket selbst (`gh issue view <ticket>`), bei Bedarf den passenden Abschnitt der Spec (`gh issue view $ISSUE`). Setze es mit dem Skill `tdd` um.
 - **Befund oder Änderungswunsch:** Ein Befund aus der Abnahme bekommt zuerst einen Test, der genau wegen des Befunds rot ist, dann den Fix.
 - **Nachprüfung:** Nur prüfen, nichts neu bauen. Laufen die Tests des Tickets, sind seine Akzeptanzkriterien im Code erfüllt? Fehlt etwas, ergänze nur das.
+- **Früh pushen:** Sind die gezielten Tests eines Teilschritts grün, sofort committen und pushen, nicht erst am Ende. Ein Abbruch durch das Zeitlimit verliert sonst alles Ungepushte (MoCAQ#752: eine Stunde Review-Korrekturen lag nur lokal).
 - **Fertig heißt:** betroffene Tests grün, alles committet und nach `$BRANCH` gepusht. Commit-Nachrichten auf Deutsch, mit der Ticket- bzw. Issue-Nummer, z. B. `feat: Export als CSV (#123)`. An der Nummer erkennt eine spätere Wiederaufnahme, was schon umgesetzt ist. Bei Bugs steht die Ursache in der Commit-Nachricht.
 - **Festgefahren:** drei Fix-Runden am selben Fehler, kaputte Toolchain oder Sackgasse → aufhören. Was fertig und grün ist, committen und pushen, den Rest nicht.
 - **Unklar:** Lässt der Auftrag eine Entscheidung offen, die du nicht aus Spec, Ticket, Code, `GLOSSARY.md` oder `docs/adr/` ableiten kannst: nicht raten. Aufhören, nichts Halbfertiges pushen, und als Rückfrage zurückmelden.

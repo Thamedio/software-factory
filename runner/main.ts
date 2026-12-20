@@ -8,7 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
-import { loadavg } from "node:os";
+import { availableParallelism, loadavg } from "node:os";
 import { createSign } from "node:crypto";
 
 export type Config = {
@@ -60,7 +60,7 @@ export type RepoOverride = { app?: AppConfig; model?: string; jobTimeoutMinutes?
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string; url?: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; oomKilled?: boolean };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; oomKilled?: boolean; cpuset?: string };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -637,9 +637,34 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
-export const agentLimits = (cfg: Config) => [
+/**
+ * Freier Kernblock für `--cpuset-cpus`, z. B. "6-7". `--cpus` deckelt nur die Rechenzeit: `nproc`, Node und
+ * pytest sehen im Container weiter alle Kerne des Servers, und ein Agent, der sich danach richtet, startet
+ * Testläufe mit zu vielen Prozessen (MoCAQ#752, 20.12.2026: 7 vitest-Worker auf 2 Kernen, die volle Suite wurde
+ * nie fertig und der Bau lief ins Zeitlimit). Mit einem Kernblock sehen alle Werkzeuge die echte Zahl.
+ * Vergeben wird von oben, Kern 0 trägt meist Interrupts und die übrigen Dienste. Kein ganzzahliger Wert,
+ * nicht genug Kerne oder kein Block frei → undefined, dann gilt der Zeitdeckel wie bisher.
+ */
+export function pickCpuset(n: number, hostCpus: number, used: (string | undefined)[]): string | undefined {
+  if (!Number.isInteger(n) || n < 1 || n >= hostCpus) return undefined;
+  const belegt = new Set<number>();
+  for (const u of used) for (const teil of (u ?? "").split(",")) {
+    const [a, b] = teil.split("-").map((x) => Number.parseInt(x, 10));
+    if (Number.isNaN(a)) continue;
+    const bis = b === undefined || Number.isNaN(b) ? a : b;
+    for (let i = a; i <= bis; i++) belegt.add(i);
+  }
+  for (let start = hostCpus - n; start >= 0; start -= n) {
+    let frei = true;
+    for (let i = start; i < start + n; i++) if (belegt.has(i)) frei = false;
+    if (frei) return `${start}-${start + n - 1}`;
+  }
+  return undefined;
+}
+
+export const agentLimits = (cfg: Config, cpuset?: string) => [
   "--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g",
-  ...(cfg.containerCpus ? ["--cpus", cfg.containerCpus] : []),
+  ...(cpuset ? ["--cpuset-cpus", cpuset] : cfg.containerCpus ? ["--cpus", cfg.containerCpus] : []),
   ...(cfg.network ? ["--network", cfg.network] : []),
   "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 ];
@@ -656,6 +681,7 @@ async function listContainers(): Promise<Container[]> {
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
       oomKilled: info.State.OOMKilled === true,
+      cpuset: info.HostConfig?.CpusetCpus || undefined,
     });
   }
   return result;
@@ -757,10 +783,14 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     if (app) writeJobFile(join(dir, "gh-token"), app.token, CONTAINER_UID, CONTAINER_UID, 0o600);
     const appEnv = app ? ["-e", "GH_TOKEN_FILE=/work/gh-token", "-e", `GH_LOGIN=${app.login}`, "-e", `GH_ID=${app.userId}`] : [];
     await docker(["rm", "-f", name]).catch(() => {});
+    const cpuset = rc.containerCpus
+      ? pickCpuset(Number(rc.containerCpus), availableParallelism(),
+          (await listContainers().catch(() => [] as Container[])).filter((c) => c.running && c.name !== name).map((c) => c.cpuset))
+      : undefined;
     await docker([
       "run", "-d", "--name", name,
       "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-      ...agentLimits(rc),
+      ...agentLimits(rc, cpuset),
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=${branchOf(cfg, repo, issue.number)}`,
       "-e", `MODEL=${rc.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
       "-e", `JOB_TIMEOUT_MINUTES=${rc.jobTimeoutMinutes}`,

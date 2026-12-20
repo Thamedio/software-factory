@@ -46,17 +46,19 @@ Jeder Reviewer bekommt nur Zeiger, keine Einschätzung von dir: den Diff-Befehl 
 
 ### 4. Befunde beheben
 
-Das machst nicht du, sondern **ein** frischer Umsetzer-Subagent (im Vordergrund). Sein Auftrag:
+Das machst nicht du, sondern frische Umsetzer-Subagenten, **nacheinander** im Vordergrund. Teile die Befunde in Pakete: **höchstens drei Muss-Befunde je Umsetzer**, Befunde zu denselben Dateien ins selbe Paket, die Hinweise in das Paket, dessen Dateien sie betreffen. Ein Umsetzer für alles wächst auf über 250k Kontext und kostet ein Vielfaches (MoCAQ#752: 13 Befunde, 171 Aufrufe, rund 23 $, und das Zeitlimit). Auftrag je Paket:
 
 ```
 Lies zuerst /factory/workflows/pocock/steps/implementer.md und halte dich daran.
-Auftrag: Review-Befunde beheben. Arbeitsort: direkt. Spec: #<spec>.
-<die Muss-Befunde und Hinweise der Reviewer im Wortlaut, doppelte nur einmal, nummeriert>
+Auftrag: Review-Befunde beheben, Paket <k> von <n>. Arbeitsort: direkt. Spec: #<spec>.
+<die Befunde dieses Pakets im Wortlaut, mit ihren Nummern aus der Gesamtliste>
 Jeden Muss-Befund am Code nachprüfen. Stimmt er: beheben, bei Verhalten mit Test. Stimmt er nicht: nicht beheben, ein Satz Begründung.
 Hinweise beheben, wenn es in wenigen Zeilen geht, sonst liegen lassen.
-Danach die volle Testsuite einmal mit knapper Ausgabe (nur Fehler), committen, pushen.
+Nur die Testdateien laufen lassen, die deine Änderungen betreffen, nicht die volle Suite. Danach committen und pushen.
 Rückmeldung: die üblichen fünf Zeilen, dazu je Befund eine Zeile „<nr>: behoben | nicht behoben: <Begründung> | Hinweis offen“.
 ```
+
+Vor dem nächsten Paket im Repo-Ordner `git pull --ff-only -q`.
 
 - Die festen Regeln gelten auch hier: `.factory/` nie ändern, keinen Test abschwächen.
 - Eine Runde genügt. Nur wenn ein Fix selbst größer wurde als der Befund (meldet der Umsetzer unter „Offen“), den betroffenen Reviewer noch einmal auf diesen Fix ansetzen, eingeschränkt auf dessen Dateien.

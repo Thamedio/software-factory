@@ -24,7 +24,7 @@ Jeder deiner Werkzeugaufrufe liest deinen ganzen bisherigen Verlauf neu. Ein Hau
    - `festgefahren` oder Tests rot → **ein** neuer, frischer Subagent mit Auftrag „Fix“: Ticketnummer, die Zeile aus der Rückmeldung, letzter Commit. Höchstens drei Runden je Ticket, dann `factory-report failed "<Ticket, was nicht grün wird und warum>"` und beenden.
    - `rückfrage` → `factory-report question "<was der Subagent herausgefunden hat>" --question "<Frage mit 2–3 Optionen und Empfehlung>"` und beenden. Fertige Tickets sind schon gepusht.
 7. **Aufräumen:** Sind alle Tickets auf `$FACTORY_BRANCH`: `git pull --ff-only -q`, Worktrees entfernen (`git worktree remove --force /work/wt/<nr>` je Ticket, dann `git worktree prune`).
-8. **Review:** Statt Schritt 7 des Skills (`code-review`) läuft das Review der Factory: lies `/factory/workflows/pocock/steps/review.md` und führe es aus. Vergleichspunkt `origin/$FACTORY_DEFAULT_BRANCH`, Spec ist #$ISSUE. Die Muss-Befunde behebt ein einzelner frischer Umsetzer.
+8. **Review:** Statt Schritt 7 des Skills (`code-review`) läuft das Review der Factory: lies `/factory/workflows/pocock/steps/review.md` und führe es aus. Vergleichspunkt `origin/$FACTORY_DEFAULT_BRANCH`, Spec ist #$ISSUE. Die Muss-Befunde beheben frische Umsetzer nacheinander, höchstens drei Befunde je Umsetzer.
 
 Der Schritt ist erst fertig, wenn alle Tickets auf `$FACTORY_BRANCH` liegen und `/work/review.md` steht.
 

@@ -192,6 +192,20 @@ lauf() {
 }
 letzte() { tail -n 1 "$W/claude.jsonl"; }
 
+echo; echo "== Kostensumme =="
+# Panne 2026-12-21 (MoCAQ #672, #527): total_cost_usd ist je Sitzung kumuliert und wurde mehrfach addiert
+mkdir -p "$T/kosten"
+cat > "$T/kosten/claude.jsonl" <<'EOF2'
+{"type":"result","session_id":"a","num_turns":6,"duration_ms":100,"total_cost_usd":1,"result":"zwischen"}
+{"type":"result","session_id":"a","num_turns":1,"duration_ms":10,"total_cost_usd":1,"result":"zwischen"}
+{"type":"result","session_id":"a","num_turns":2,"duration_ms":10,"total_cost_usd":5.5,"result":"a fertig"}
+{"type":"result","session_id":"b","num_turns":3,"duration_ms":10,"total_cost_usd":0.25,"result":"b fertig"}
+{"type":"result","num_turns":1,"duration_ms":10,"total_cost_usd":0.25,"result":"ohne Sitzung"}
+{"type":"result","num_turns":1,"duration_ms":10,"total_cost_usd":0.5,"result":"ende"}
+EOF2
+( export FACTORY_WORK="$T/kosten"; source "$ENTRY"; set +e; ZEIT_ABBRUCH=""; summenzeile )
+gleich "Höchstwert je Sitzung, Schritte und Dauer addiert" "$(tail -n 1 "$T/kosten/claude.jsonl" | jq -c '[.total_cost_usd, .num_turns, .duration_ms, .result]')" '[6.5,14,150,"ende"]'
+
 echo; echo "== Wege =="
 neu voll
 lauf "voller Pfad (new, keine Triage)"

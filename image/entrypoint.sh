@@ -214,6 +214,8 @@ run_step() {
 weiter() { [ "$CODE" -eq 0 ] && [ -z "$ZEIT_ABBRUCH" ] && ! reported_end; }
 
 # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen.
+# total_cost_usd ist je Sitzung kumuliert: Meldet ein Aufruf mehrere Ergebnisse (Hintergrund-Agenten),
+# zählt nur sein Höchstwert. Schritte und Dauer gelten je Ergebnis und werden addiert (MoCAQ#672, 21.12.2026).
 # Verträgt eine abgeschnittene letzte Zeile (Claude wurde mitten im Schreiben beendet).
 summenzeile() {
   local zeile
@@ -221,7 +223,8 @@ summenzeile() {
   zeile=$(jq -R -c 'fromjson? | select(type == "object" and .type == "result")' "$WORK/claude.jsonl" 2>/dev/null \
     | jq -s -c --arg abbruch "$ZEIT_ABBRUCH" '{type: "result", subtype: "factory-total",
         is_error: (map(.is_error // false) | any), num_turns: (map(.num_turns // 0) | add // 0),
-        duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
+        duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (to_entries | group_by(.value.session_id // .key)
+          | map(map(.value.total_cost_usd // 0) | max) | add // 0),
         result: (if $abbruch != "" then $abbruch else (last.result // "") end)}
         + (if $abbruch != "" then {factory_timeout: true} else {} end)' 2>/dev/null) || zeile=""
   [ -n "$zeile" ] && echo "$zeile" >> "$WORK/claude.jsonl"
